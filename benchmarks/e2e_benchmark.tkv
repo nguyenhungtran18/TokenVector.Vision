@@ -1,0 +1,94 @@
+# -*- coding: utf-8 -*-
+# END-TO-END benchmark: decode a REAL BMP image -> resize -> normalize -> CHW.
+# The BMP is stored as a Base64 text wrapper because TokenVector's `open()`
+# has text modes only; the bytes themselves are produced by OpenCV in
+# %TEMP%\opencode\make_real_images.py (gradient + shapes, not a flat image).
+#
+# Two measurements per resolution:
+#   * pipeline only  : decode once outside the timer, then 200/20 resizes.
+#   * full end-to-end: decode + resize + normalize inside the timer.
+# Same iteration counts as bench_e2e.py (OpenCV / TorchVision).
+
+from tv import image_buffer_create_float32_chw
+from vision_codecs import codec_decode_file_new, codec_resize_normalize_chw_bmp_b
+from vision_codecs import codec_resize_normalize_chw_bmp_ptr
+from vision_nms_avx2 import resize_bmp_norm_avx2
+from vision_fused import resize_normalize_chw, resize_normalize_chw_into
+from vision_normalize import imagenet_mean, imagenet_std
+
+
+def export_values(path: "str", xs: "list[f64]") -> "i32":
+    s = ""
+    i = 0
+    while i < len(xs):
+        s = s + str(xs[i])
+        if i < len(xs) - 1:
+            s = s + ","
+        i = i + 1
+    path_write_text(path, s)
+    return 0
+
+
+def bench_one(path: "str", label: "str", iters: "i32", mean: "list[f64]",
+              std: "list[f64]") -> "i32":
+    img = codec_decode_file_new(path)
+    dst = image_buffer_create_float32_chw(224, 224, 3)
+
+    # Functional reference output for the Python cross-check.
+    out = resize_normalize_chw(img, 224, 224, mean, std)
+    if label == "640":
+        export_values(path_join(path_dirname(path), "tkv_e2e_out.txt"), out.data)
+
+    i = 0
+    while i < 20:
+        r = resize_normalize_chw_into(img, dst, 224, 224, mean, std)
+        i = i + 1
+    t0 = time_perf()
+    i = 0
+    while i < iters:
+        r = resize_normalize_chw_into(img, dst, 224, 224, mean, std)
+        i = i + 1
+    t1 = time_perf()
+    ms = (t1 - t0) * 1000.0 / float(iters)
+    print("E2E " + label + " pipeline-only: " + str(ms) + " ms | " + str(float(iters) / (t1 - t0)) + " FPS")
+
+    t0 = time_perf()
+    i = 0
+    while i < iters:
+        decoded = codec_decode_file_new(path)
+        r = resize_normalize_chw_into(decoded, dst, 224, 224, mean, std)
+        i = i + 1
+    t1 = time_perf()
+    ms = (t1 - t0) * 1000.0 / float(iters)
+    print("E2E " + label + " decode+fuse:  " + str(ms) + " ms | " + str(float(iters) / (t1 - t0)) + " FPS")
+
+    # Fused decode+resize (TRIZ: merge operations): sample BMP bytes directly
+    # at the output coordinates instead of materialising the whole 4K image.
+    t0 = time_perf()
+    i = 0
+    while i < iters:
+        r = codec_resize_normalize_chw_bmp_b(path, 224, 224, mean, std)
+        i = i + 1
+    t1 = time_perf()
+    ms = (t1 - t0) * 1000.0 / float(iters)
+    print("E2E " + label + " FUSED decode+resize: " + str(ms) + " ms | " + str(float(iters) / (t1 - t0)) + " FPS")
+
+    t0 = time_perf()
+    i = 0
+    while i < iters:
+        r = codec_resize_normalize_chw_bmp_ptr(path, 224, 224, mean, std)
+        i = i + 1
+    t1 = time_perf()
+    ms = (t1 - t0) * 1000.0 / float(iters)
+    print("E2E " + label + " FUSED pointer: " + str(ms) + " ms | " + str(float(iters) / (t1 - t0)) + " FPS")
+    return 0
+
+
+def run() -> "i32":
+    base = path_join(path_join(os_getenv("TEMP"), "opencode"), "real_images")
+    mean = imagenet_mean()
+    std = imagenet_std()
+    bench_one(path_join(base, "real_640.bmp"), "640", 200, mean, std)
+    bench_one(path_join(base, "real_4k.bmp"), "4K", 20, mean, std)
+    print("TOKENVECTOR E2E DONE")
+    return 0

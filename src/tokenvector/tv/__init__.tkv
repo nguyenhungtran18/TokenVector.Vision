@@ -1,0 +1,981 @@
+# Copyright (c) TokenVector Project. All rights reserved.
+# Licensed under the MIT License.
+#
+# TV-1001: TokenVector (`.tkv`) TokenVector.Vision core (`tv` package root).
+#
+# This file is the TokenVector.Vision equivalent of the TV-1001 stdlib's
+# `core.tkv`: the acyclic root that every other vision module depends on. It
+# holds, 1:1 with the C# reference:
+#   Common/PixelFormat        -> module constants + pixel_format_* accessors
+#   Common/MemoryLayout       -> module constants + memory_layout_* accessors
+#   Common/InterpolationMode  -> module constants + interpolation_* accessors
+#   Common/ImageInfo          -> class ImageInfo + image_info_* functions
+#   Common/ImageBuffer        -> class ImageBuffer + image_buffer_* functions
+#   Common/VisionBufferPool   -> class VisionBufferPool + vision_buffer_pool_*
+#   Batching/BatchOps         -> stack_nchw
+#   Transforms/IVisionTransform, Filters/IVisionFilter,
+#   Codecs/IImageDecoder, Codecs/IImageEncoder
+#                              -> the *_MARKER constants and contract functions
+#
+# Module-boundary rules this file is written against (all verified against
+# `tkvc` v1.0.0):
+#   - `from tv import <name>` resolves for FUNCTIONS, so every shared operation
+#     is exposed as a module-level function.
+#   - A CLASS cannot cross a module boundary (`from tv import ImageBuffer`
+#     fails with "File khong co ham top-level nao co annotation kieu DSL").
+#     `ImageInfo` and `ImageBuffer` therefore stay usable inside this module
+#     and inside the aggregate build; the cross-module API is the functional
+#     surface below, which carries pixel storage as `list[f64]` plus explicit
+#     shape scalars. This mirrors how the TV-1001 stdlib passes arrays and
+#     shapes between modules rather than objects.
+#
+# Fidelity notes (see each vision_*.tkv module for its own):
+#   - `enum` -> `i32` module constants + `*_name()` lookup.
+#   - `NativeMemory.AlignedAlloc(ptr, 64)` -> a `list[f64]`, zero filled. TV-1001
+#     lists carry no alignment guarantee, so the 64-byte cacheline alignment is
+#     not reproducible; `ALIGNMENT_BYTES` records the intended value.
+#   - 8-bit pixel formats are carried in `list[f64]` in their native 0-255
+#     range, so every numeric result matches the C# path; only the storage
+#     width differs.
+
+# --- PixelFormat (Common/PixelFormat) -------------------------------------
+PIXEL_FORMAT_GRAYSCALE8 = 1
+PIXEL_FORMAT_RGB24 = 3
+PIXEL_FORMAT_BGR24 = 4
+PIXEL_FORMAT_RGBA32 = 5
+PIXEL_FORMAT_BGRA32 = 6
+PIXEL_FORMAT_FLOAT32_GRAYSCALE = 10
+PIXEL_FORMAT_FLOAT32_RGB = 11
+PIXEL_FORMAT_FLOAT32_PLANAR = 12
+PIXEL_FORMAT_FLOAT32_RGBA = 13
+
+# --- MemoryLayout (Common/MemoryLayout) -----------------------------------
+MEMORY_LAYOUT_HWC = 0
+MEMORY_LAYOUT_CHW = 1
+MEMORY_LAYOUT_NCHW = 2
+MEMORY_LAYOUT_NHWC = 3
+
+# --- InterpolationMode (Common/InterpolationMode) -------------------------
+INTERPOLATION_NEAREST = 0
+INTERPOLATION_BILINEAR = 1
+INTERPOLATION_BICUBIC = 2
+INTERPOLATION_LANCZOS = 3
+
+# C# `const nuint Alignment = 64` / minimum-allocation floor of 64 bytes.
+ALIGNMENT_BYTES = 64
+MIN_ALLOC_BYTES = 64
+
+
+# =========================================================================
+# PixelFormat helpers
+# =========================================================================
+
+def pixel_format_is_float(fmt: "i32") -> "i32":
+    if fmt == PIXEL_FORMAT_FLOAT32_GRAYSCALE:
+        return 1
+    if fmt == PIXEL_FORMAT_FLOAT32_RGB:
+        return 1
+    if fmt == PIXEL_FORMAT_FLOAT32_PLANAR:
+        return 1
+    if fmt == PIXEL_FORMAT_FLOAT32_RGBA:
+        return 1
+    return 0
+
+def pixel_format_bytes_per_element(fmt: "i32") -> "i32":
+    if pixel_format_is_float(fmt) == 1:
+        return 4
+    return 1
+
+def pixel_format_default_channels(fmt: "i32") -> "i32":
+    if fmt == PIXEL_FORMAT_GRAYSCALE8:
+        return 1
+    if fmt == PIXEL_FORMAT_FLOAT32_GRAYSCALE:
+        return 1
+    if fmt == PIXEL_FORMAT_RGB24:
+        return 3
+    if fmt == PIXEL_FORMAT_BGR24:
+        return 3
+    if fmt == PIXEL_FORMAT_FLOAT32_RGB:
+        return 3
+    if fmt == PIXEL_FORMAT_FLOAT32_PLANAR:
+        return 3
+    if fmt == PIXEL_FORMAT_RGBA32:
+        return 4
+    if fmt == PIXEL_FORMAT_BGRA32:
+        return 4
+    if fmt == PIXEL_FORMAT_FLOAT32_RGBA:
+        return 4
+    return 0
+
+def pixel_format_name(fmt: "i32") -> "str":
+    if fmt == PIXEL_FORMAT_GRAYSCALE8:
+        return "Grayscale8"
+    if fmt == PIXEL_FORMAT_RGB24:
+        return "Rgb24"
+    if fmt == PIXEL_FORMAT_BGR24:
+        return "Bgr24"
+    if fmt == PIXEL_FORMAT_RGBA32:
+        return "Rgba32"
+    if fmt == PIXEL_FORMAT_BGRA32:
+        return "Bgra32"
+    if fmt == PIXEL_FORMAT_FLOAT32_GRAYSCALE:
+        return "Float32Grayscale"
+    if fmt == PIXEL_FORMAT_FLOAT32_RGB:
+        return "Float32Rgb"
+    if fmt == PIXEL_FORMAT_FLOAT32_PLANAR:
+        return "Float32Planar"
+    if fmt == PIXEL_FORMAT_FLOAT32_RGBA:
+        return "Float32Rgba"
+    return "Unknown"
+
+
+# =========================================================================
+# MemoryLayout / InterpolationMode helpers
+# =========================================================================
+
+def memory_layout_rank(layout: "i32") -> "i32":
+    if layout == MEMORY_LAYOUT_HWC:
+        return 3
+    if layout == MEMORY_LAYOUT_CHW:
+        return 3
+    if layout == MEMORY_LAYOUT_NCHW:
+        return 4
+    if layout == MEMORY_LAYOUT_NHWC:
+        return 4
+    return 0
+
+def memory_layout_name(layout: "i32") -> "str":
+    if layout == MEMORY_LAYOUT_HWC:
+        return "HWC"
+    if layout == MEMORY_LAYOUT_CHW:
+        return "CHW"
+    if layout == MEMORY_LAYOUT_NCHW:
+        return "NCHW"
+    if layout == MEMORY_LAYOUT_NHWC:
+        return "NHWC"
+    return "Unknown"
+
+def interpolation_name(mode: "i32") -> "str":
+    if mode == INTERPOLATION_NEAREST:
+        return "Nearest"
+    if mode == INTERPOLATION_BILINEAR:
+        return "Bilinear"
+    if mode == INTERPOLATION_BICUBIC:
+        return "Bicubic"
+    if mode == INTERPOLATION_LANCZOS:
+        return "Lanczos"
+    return "Unknown"
+
+def interpolation_support(mode: "i32") -> "i32":
+    if mode == INTERPOLATION_NEAREST:
+        return 0
+    if mode == INTERPOLATION_BILINEAR:
+        return 1
+    if mode == INTERPOLATION_BICUBIC:
+        return 2
+    if mode == INTERPOLATION_LANCZOS:
+        return 3
+    return 0
+
+
+# =========================================================================
+# ImageInfo (Common/ImageInfo)
+# =========================================================================
+
+class ImageInfo:
+    width: "i32"
+    height: "i32"
+    channels: "i32"
+    format: "i32"
+    stride: "i32"
+    layout: "i32"
+    is_floating_point: "i32"
+
+    def __init__(self, width: "i32", height: "i32", channels: "i32", format: "i32",
+                 stride: "i32", layout: "i32", is_floating_point: "i32"):
+        self.width = width
+        self.height = height
+        self.channels = channels
+        self.format = format
+        self.stride = stride
+        self.layout = layout
+        self.is_floating_point = is_floating_point
+
+    def total_pixels(self) -> "i32":
+        return self.width * self.height
+
+    def total_elements(self) -> "i32":
+        return self.width * self.height * self.channels
+
+    def bytes_per_element(self) -> "i32":
+        if self.is_floating_point == 1:
+            return 4
+        return 1
+
+    def total_bytes(self) -> "i32":
+        if self.layout == MEMORY_LAYOUT_HWC:
+            return self.stride * self.height
+        return self.total_elements() * self.bytes_per_element()
+
+    def to_string(self) -> "str":
+        s = "ImageInfo("
+        s = s + str(self.width)
+        s = s + "x"
+        s = s + str(self.height)
+        s = s + "x"
+        s = s + str(self.channels)
+        s = s + ", Format="
+        s = s + pixel_format_name(self.format)
+        s = s + ", Layout="
+        s = s + memory_layout_name(self.layout)
+        s = s + ", Stride="
+        s = s + str(self.stride)
+        s = s + ")"
+        return s
+
+
+# C# `new ImageInfo(width, height, channels, format, stride = 0, layout = HWC)`.
+# TV-1001 functions take no optional parameters, so `stride` and `layout` are
+# explicit; pass 0 for stride to get the computed default.
+def image_info_make(width: "i32", height: "i32", channels: "i32", fmt: "i32",
+                    stride: "i32", layout: "i32") -> "ImageInfo":
+    if width <= 0:
+        raise ValueError("Width must be positive.")
+    if height <= 0:
+        raise ValueError("Height must be positive.")
+    if channels <= 0:
+        raise ValueError("Channels must be positive.")
+
+    is_f = pixel_format_is_float(fmt)
+    element_size = 1
+    if is_f == 1:
+        element_size = 4
+
+    default_row_bytes = width * channels * element_size
+    final_stride = 0
+    if stride > 0:
+        final_stride = stride
+    elif layout == MEMORY_LAYOUT_HWC:
+        final_stride = default_row_bytes
+    else:
+        final_stride = width * element_size
+
+    return ImageInfo(width, height, channels, fmt, final_stride, layout, is_f)
+
+
+def image_info_rgb(width: "i32", height: "i32") -> "ImageInfo":
+    return image_info_make(width, height, 3, PIXEL_FORMAT_RGB24, width * 3, MEMORY_LAYOUT_HWC)
+
+def image_info_grayscale(width: "i32", height: "i32") -> "ImageInfo":
+    return image_info_make(width, height, 1, PIXEL_FORMAT_GRAYSCALE8, width, MEMORY_LAYOUT_HWC)
+
+def image_info_rgba(width: "i32", height: "i32") -> "ImageInfo":
+    return image_info_make(width, height, 4, PIXEL_FORMAT_RGBA32, width * 4, MEMORY_LAYOUT_HWC)
+
+def image_info_float32_chw(width: "i32", height: "i32", channels: "i32") -> "ImageInfo":
+    return image_info_make(width, height, channels, PIXEL_FORMAT_FLOAT32_PLANAR, width * 4, MEMORY_LAYOUT_CHW)
+
+# The C# Float32NCHW folds the batch into the virtual height so the buffer stays
+# a single 3D plane; that folding is preserved.
+def image_info_float32_nchw(batch_size: "i32", channels: "i32", height: "i32", width: "i32") -> "ImageInfo":
+    return image_info_make(width, height * batch_size, channels, PIXEL_FORMAT_FLOAT32_PLANAR, width * 4, MEMORY_LAYOUT_NCHW)
+
+def image_info_float32_hwc(width: "i32", height: "i32", channels: "i32") -> "ImageInfo":
+    return image_info_make(width, height, channels, PIXEL_FORMAT_FLOAT32_RGB, width * channels * 4, MEMORY_LAYOUT_HWC)
+
+def image_info_equals(a: "ImageInfo", b: "ImageInfo") -> "i32":
+    if a.width != b.width:
+        return 0
+    if a.height != b.height:
+        return 0
+    if a.channels != b.channels:
+        return 0
+    if a.format != b.format:
+        return 0
+    if a.stride != b.stride:
+        return 0
+    if a.layout != b.layout:
+        return 0
+    return 1
+
+# C# `HashCode.Combine(Width, Height, Channels, (int)Format, Stride, (int)Layout)`
+# reduced to an integer fold over the same field order.
+def image_info_hash(info: "ImageInfo") -> "i32":
+    acc = 17
+    acc = acc * 31 + info.width
+    acc = acc * 31 + info.height
+    acc = acc * 31 + info.channels
+    acc = acc * 31 + info.format
+    acc = acc * 31 + info.stride
+    acc = acc * 31 + info.layout
+    return acc
+
+
+# =========================================================================
+# ImageBuffer (Common/ImageBuffer)
+# =========================================================================
+
+class ImageBuffer:
+    width: "i32"
+    height: "i32"
+    channels: "i32"
+    format: "i32"
+    layout: "i32"
+    origin_x: "i32"
+    origin_y: "i32"
+    stride_elems: "i32"
+    is_owner: "i32"
+    ref_count: "i32"
+    is_disposed: "i32"
+    stride: "i32"
+    is_float: "i32"
+    data: "list[f64]"
+
+    def __init__(self, width: "i32", height: "i32", channels: "i32", format: "i32",
+                 layout: "i32", origin_x: "i32", origin_y: "i32", stride_elems: "i32",
+                 is_owner: "i32", ref_count: "i32", is_disposed: "i32", stride: "i32",
+                 is_float: "i32"):
+        self.width = width
+        self.height = height
+        self.channels = channels
+        self.format = format
+        self.layout = layout
+        self.origin_x = origin_x
+        self.origin_y = origin_y
+        self.stride_elems = stride_elems
+        self.is_owner = is_owner
+        self.ref_count = ref_count
+        self.is_disposed = is_disposed
+        self.stride = stride
+        self.is_float = is_float
+        self.data = []
+
+    def element_count(self) -> "i32":
+        return self.width * self.height * self.channels
+
+    def bytes_per_element(self) -> "i32":
+        if self.is_float == 1:
+            return 4
+        return 1
+
+    def byte_length(self) -> "i32":
+        if self.layout == MEMORY_LAYOUT_HWC:
+            return self.stride * self.height
+        return self.element_count() * self.bytes_per_element()
+
+    def total_pixels(self) -> "i32":
+        return self.width * self.height
+
+    def alloc(self) -> "i32":
+        total = self.element_count()
+        self.data = f64_list_n(total)
+        return 0
+
+    def flat_index(self, x: "i32", y: "i32", c: "i32") -> "i32":
+        return (self.origin_y + y) * self.stride_elems + (self.origin_x + x) * self.channels + c
+
+    def get_at(self, x: "i32", y: "i32", c: "i32") -> "f64":
+        if self.is_disposed == 1:
+            raise ValueError("ImageBuffer has been disposed.")
+        return self.data[self.flat_index(x, y, c)]
+
+    def set_at(self, x: "i32", y: "i32", c: "i32", value: "f64") -> "i32":
+        if self.is_disposed == 1:
+            raise ValueError("ImageBuffer has been disposed.")
+        self.data[self.flat_index(x, y, c)] = value
+        return 0
+
+    def get_pixel(self, x: "i32", y: "i32") -> "f64":
+        return self.get_at(x, y, 0)
+
+    def row_start_index(self, y: "i32") -> "i32":
+        if y < 0 or y >= self.height:
+            raise ValueError("Row index out of range.")
+        return (self.origin_y + y) * self.stride_elems + self.origin_x * self.channels
+
+    def row_length(self) -> "i32":
+        return self.width * self.channels
+
+    def get_row(self, y: "i32") -> "list[f64]":
+        base = self.row_start_index(y)
+        out = []
+        for i in range(self.row_length()):
+            out.append(self.data[base + i])
+        return out
+
+    def set_row(self, y: "i32", values: "list[f64]") -> "i32":
+        base = self.row_start_index(y)
+        for i in range(len(values)):
+            self.data[base + i] = values[i]
+        return 0
+
+    def channel_plane_offset(self, channel: "i32") -> "i32":
+        if self.is_float != 1 or self.layout != MEMORY_LAYOUT_CHW:
+            raise ValueError("Operation requires Float32 planar CHW layout.")
+        if channel < 0 or channel >= self.channels:
+            raise ValueError("Channel index out of range.")
+        base = (self.origin_y * self.stride_elems) + self.origin_x
+        return base + channel * (self.width * self.height)
+
+    def get_channel_plane(self, channel: "i32") -> "list[f64]":
+        base = self.channel_plane_offset(channel)
+        out = []
+        for i in range(self.width * self.height):
+            out.append(self.data[base + i])
+        return out
+
+    def fill_zero(self) -> "i32":
+        for i in range(len(self.data)):
+            self.data[i] = 0.0
+        return 0
+
+    def copy_to(self, destination: "ImageBuffer") -> "i32":
+        if destination.width != self.width:
+            raise ValueError("Destination buffer dimensions or format mismatch.")
+        if destination.height != self.height:
+            raise ValueError("Destination buffer dimensions or format mismatch.")
+        if destination.channels != self.channels:
+            raise ValueError("Destination buffer dimensions or format mismatch.")
+        if destination.format != self.format:
+            raise ValueError("Destination buffer dimensions or format mismatch.")
+        if self.stride == destination.stride and self.layout == destination.layout:
+            for i in range(len(self.data)):
+                if i >= len(destination.data):
+                    break
+                destination.data[i] = self.data[i]
+        else:
+            for y in range(self.height):
+                src_base = self.row_start_index(y)
+                dst_base = destination.row_start_index(y)
+                for i in range(self.row_length()):
+                    destination.data[dst_base + i] = self.data[src_base + i]
+        return 0
+
+    def clone(self) -> "ImageBuffer":
+        c = image_buffer_create(self.width, self.height, self.channels, self.format, self.layout)
+        self.copy_to(c)
+        return c
+
+    def add_ref(self) -> "i32":
+        if self.is_disposed == 1:
+            raise ValueError("ImageBuffer has been disposed.")
+        self.ref_count = self.ref_count + 1
+        return 0
+
+    def dispose(self) -> "i32":
+        if self.is_disposed == 1:
+            return 0
+        self.is_disposed = 1
+        self.ref_count = self.ref_count - 1
+        if self.ref_count <= 0:
+            if self.is_owner == 1:
+                self.data = []
+        return 0
+
+    def is_alive(self) -> "i32":
+        return self.is_disposed
+
+
+def _new_buffer(width: "i32", height: "i32", channels: "i32", fmt: "i32",
+                layout: "i32", is_owner: "i32") -> "ImageBuffer":
+    is_f = pixel_format_is_float(fmt)
+    stride_bytes = 0
+    stride_elems = 0
+    if layout == MEMORY_LAYOUT_HWC:
+        stride_bytes = width * channels * pixel_format_bytes_per_element(fmt)
+        stride_elems = width * channels
+    else:
+        stride_bytes = width * pixel_format_bytes_per_element(fmt)
+        stride_elems = width
+    b = ImageBuffer(width, height, channels, fmt, layout, 0, 0, stride_elems,
+                    is_owner, 1, 0, stride_bytes, is_f)
+    b.alloc()
+    return b
+
+def image_buffer_create(width: "i32", height: "i32", channels: "i32",
+                        fmt: "i32", layout: "i32") -> "ImageBuffer":
+    return _new_buffer(width, height, channels, fmt, layout, 1)
+
+
+# Wrap an existing backing list without allocating/copying it (zero-copy view).
+def image_buffer_wrap(data: "list[f64]", width: "i32", height: "i32",
+                      channels: "i32", fmt: "i32", layout: "i32") -> "ImageBuffer":
+    is_f = pixel_format_is_float(fmt)
+    stride_bytes = 0
+    stride_elems = 0
+    if layout == MEMORY_LAYOUT_HWC:
+        stride_bytes = width * channels * pixel_format_bytes_per_element(fmt)
+        stride_elems = width * channels
+    else:
+        stride_bytes = width * pixel_format_bytes_per_element(fmt)
+        stride_elems = width
+    b = ImageBuffer(width, height, channels, fmt, layout, 0, 0, stride_elems,
+                    0, 1, 0, stride_bytes, is_f)
+    b.data = data
+    return b
+
+def image_buffer_create_rgb(width: "i32", height: "i32") -> "ImageBuffer":
+    return _new_buffer(width, height, 3, PIXEL_FORMAT_RGB24, MEMORY_LAYOUT_HWC, 1)
+
+def image_buffer_create_grayscale(width: "i32", height: "i32") -> "ImageBuffer":
+    return _new_buffer(width, height, 1, PIXEL_FORMAT_GRAYSCALE8, MEMORY_LAYOUT_HWC, 1)
+
+def image_buffer_create_rgba(width: "i32", height: "i32") -> "ImageBuffer":
+    return _new_buffer(width, height, 4, PIXEL_FORMAT_RGBA32, MEMORY_LAYOUT_HWC, 1)
+
+def image_buffer_create_float32_chw(width: "i32", height: "i32", channels: "i32") -> "ImageBuffer":
+    return _new_buffer(width, height, channels, PIXEL_FORMAT_FLOAT32_PLANAR, MEMORY_LAYOUT_CHW, 1)
+
+def image_buffer_create_float32_nchw(batch_size: "i32", channels: "i32",
+                                     height: "i32", width: "i32") -> "ImageBuffer":
+    return _new_buffer(width, height * batch_size, channels, PIXEL_FORMAT_FLOAT32_PLANAR, MEMORY_LAYOUT_NCHW, 1)
+
+def image_buffer_create_float32_hwc(width: "i32", height: "i32", channels: "i32") -> "ImageBuffer":
+    return _new_buffer(width, height, channels, PIXEL_FORMAT_FLOAT32_RGB, MEMORY_LAYOUT_HWC, 1)
+
+def image_buffer_info(buf: "ImageBuffer") -> "ImageInfo":
+    return ImageInfo(buf.width, buf.height, buf.channels, buf.format,
+                     buf.stride, buf.layout, buf.is_float)
+
+# C# ImageBuffer.Slice: a zero-copy sub-region view. The child record shares the
+# parent's storage by reference and carries its own origin, so a write through
+# a view is visible in the parent exactly as with the C# `byte*` + offset model.
+def image_buffer_slice(parent: "ImageBuffer", x: "i32", y: "i32",
+                       width: "i32", height: "i32") -> "ImageBuffer":
+    if x < 0 or y < 0:
+        raise ValueError("Sub-region bounds exceed image dimensions.")
+    if width <= 0 or height <= 0:
+        raise ValueError("Sub-region bounds exceed image dimensions.")
+    if x + width > parent.width:
+        raise ValueError("Sub-region bounds exceed image dimensions.")
+    if y + height > parent.height:
+        raise ValueError("Sub-region bounds exceed image dimensions.")
+    if parent.layout != MEMORY_LAYOUT_HWC:
+        raise ValueError("Zero-copy 2D sub-region slicing is currently optimized for HWC layout.")
+
+    child = ImageBuffer(width, height, parent.channels, parent.format, parent.layout,
+                        parent.origin_x + x, parent.origin_y + y, parent.stride_elems,
+                        0, 1, 0, parent.stride, parent.is_float)
+    child.data = parent.data
+    child.add_ref()
+    return child
+
+
+# =========================================================================
+# Functional buffer surface (the cross-module API)
+# =========================================================================
+# These take storage plus explicit shape scalars instead of a record, because a
+# class cannot cross a `tkvc` module boundary. They are the form every other
+# vision_*.tkv module uses.
+
+def buf_element_count(width: "i32", height: "i32", channels: "i32") -> "i32":
+    return width * height * channels
+
+def buf_alloc(width: "i32", height: "i32", channels: "i32", fill: "f64") -> "list[f64]":
+    total = width * height * channels
+    out = []
+    for i in range(total):
+        out.append(fill)
+    return out
+
+def buf_row_base(stride_elems: "i32", origin_x: "i32", origin_y: "i32",
+                 channels: "i32", y: "i32") -> "i32":
+    return (origin_y + y) * stride_elems + origin_x * channels
+
+def buf_get(data: "list[f64]", stride_elems: "i32", origin_x: "i32", origin_y: "i32",
+            channels: "i32", x: "i32", y: "i32", c: "i32") -> "f64":
+    return data[(origin_y + y) * stride_elems + (origin_x + x) * channels + c]
+
+def buf_set(data: "list[f64]", stride_elems: "i32", origin_x: "i32", origin_y: "i32",
+            channels: "i32", x: "i32", y: "i32", c: "i32", value: "f64") -> "i32":
+    data[(origin_y + y) * stride_elems + (origin_x + x) * channels + c] = value
+    return 0
+
+def buf_plane_base(stride_elems: "i32", origin_x: "i32", origin_y: "i32",
+                   width: "i32", height: "i32", channel: "i32") -> "i32":
+    return (origin_y * stride_elems) + origin_x + channel * (width * height)
+
+def buf_plane(data: "list[f64]", stride_elems: "i32", origin_x: "i32", origin_y: "i32",
+              width: "i32", height: "i32", channel: "i32") -> "list[f64]":
+    base = buf_plane_base(stride_elems, origin_x, origin_y, width, height, channel)
+    out = []
+    for i in range(width * height):
+        out.append(data[base + i])
+    return out
+
+def buf_row(data: "list[f64]", stride_elems: "i32", origin_x: "i32", origin_y: "i32",
+            channels: "i32", y: "i32", count: "i32") -> "list[f64]":
+    base = buf_row_base(stride_elems, origin_x, origin_y, channels, y)
+    out = []
+    for i in range(count):
+        out.append(data[base + i])
+    return out
+
+def buf_copy(dst: "list[f64]", src: "list[f64]", count: "i32") -> "i32":
+    for i in range(count):
+        dst[i] = src[i]
+    return 0
+
+def buf_clear(data: "list[f64]") -> "i32":
+    for i in range(len(data)):
+        data[i] = 0.0
+    return 0
+
+def buf_fill(data: "list[f64]", value: "f64") -> "i32":
+    for i in range(len(data)):
+        data[i] = value
+    return 0
+
+def buf_crop(src: "list[f64]", stride_elems: "i32", origin_x: "i32", origin_y: "i32",
+             channels: "i32", x: "i32", y: "i32", width: "i32",
+             height: "i32") -> "list[f64]":
+    out = []
+    for r in range(height):
+        base = buf_row_base(stride_elems, origin_x, origin_y, channels, y + r) + x * channels
+        for i in range(width * channels):
+            out.append(src[base + i])
+    return out
+
+
+# --- small numeric helpers (the TV-1001 "module-level helper" convention) --
+
+def clamp_i32(v: "i32", lo: "i32", hi: "i32") -> "i32":
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    return v
+
+def clamp_f64(v: "f64", lo: "f64", hi: "f64") -> "f64":
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    return v
+
+def min_f64(a: "f64", b: "f64") -> "f64":
+    if a < b:
+        return a
+    return b
+
+def max_f64(a: "f64", b: "f64") -> "f64":
+    if a > b:
+        return a
+    return b
+
+def abs_f64(a: "f64") -> "f64":
+    if a < 0.0:
+        return -a
+    return a
+
+# The C# `Math.Max` / `Math.Min` overloads for `int`. TV-1001's `min`/`max`
+# builtins resolve to the integer forms only, so the f64 variants above and
+# these i32 variants together cover every Math.Min/Max use in the C# source.
+def max_i32(a: "i32", b: "i32") -> "i32":
+    if a > b:
+        return a
+    return b
+
+def min_i32(a: "i32", b: "i32") -> "i32":
+    if a < b:
+        return a
+    return b
+
+# `MathF.Atan2` / `Math.Atan2`. TV-1001 registers `atan` (one argument) but not
+# the two-argument form, so it is reconstructed here from `atan` plus explicit
+# quadrant correction. Accuracy is the same as the underlying `atan`.
+PI_F64 = 3.14159265358979323846
+HALF_PI_F64 = 1.57079632679489661923
+
+def atan2_f64(y: "f64", x: "f64") -> "f64":
+    if x > 0.0:
+        return atan(y / x)
+    if x < 0.0:
+        if y >= 0.0:
+            return atan(y / x) + PI_F64
+        return atan(y / x) - PI_F64
+    # x == 0
+    if y > 0.0:
+        return HALF_PI_F64
+    if y < 0.0:
+        return -HALF_PI_F64
+    return 0.0
+
+
+class VisionBufferPool:
+    width: "i32"
+    height: "i32"
+    channels: "i32"
+    format: "i32"
+    layout: "i32"
+    max_capacity: "i32"
+    current_allocated: "i32"
+    is_disposed: "i32"
+    # Parallel slot tables. Slot i owns slot_w[i], slot_h[i], slot_data[i].
+    slot_w: "list[i32]"
+    slot_h: "list[i32]"
+    slot_c: "list[i32]"
+    slot_fmt: "list[i32]"
+    slot_layout: "list[i32]"
+    slot_in_use: "list[i32]"
+    slot_data: "list[list[f64]]"
+    free_slots: "list[i32]"
+
+    def __init__(self, width: "i32", height: "i32", channels: "i32", format: "i32",
+                 layout: "i32", max_capacity: "i32", current_allocated: "i32",
+                 is_disposed: "i32"):
+        self.width = width
+        self.height = height
+        self.channels = channels
+        self.format = format
+        self.layout = layout
+        self.max_capacity = max_capacity
+        self.current_allocated = current_allocated
+        self.is_disposed = is_disposed
+        self.slot_w = []
+        self.slot_h = []
+        self.slot_c = []
+        self.slot_fmt = []
+        self.slot_layout = []
+        self.slot_in_use = []
+        self.slot_data = []
+        self.free_slots = []
+
+    def available_count(self) -> "i32":
+        return len(self.free_slots)
+
+    def total_allocated(self) -> "i32":
+        return self.current_allocated
+
+    def slot_count(self) -> "i32":
+        return len(self.slot_data)
+
+
+def _pool_alloc_slot(pool: "VisionBufferPool") -> "i32":
+    # Builds a zero-filled slot locally and appends it, rather than passing a
+    # list through a method boundary (which the current codegen mishandles).
+    w = pool.width
+    h = pool.height
+    c = pool.channels
+    is_f = 0
+    if pool.format == 10 or pool.format == 11 or pool.format == 12 or pool.format == 13:
+        is_f = 1
+    count = w * h * c
+
+    d = []
+    for i in range(count):
+        d.append(0.0)
+
+    slot = len(pool.slot_data)
+    pool.slot_data.append(d)
+    pool.slot_w.append(w)
+    pool.slot_h.append(h)
+    pool.slot_c.append(c)
+    pool.slot_fmt.append(pool.format)
+    pool.slot_layout.append(pool.layout)
+    pool.slot_in_use.append(1)
+    pool.current_allocated = pool.current_allocated + 1
+    return slot
+
+
+# C# VisionBufferPool(templateInfo, initialPrewarm = 4, maxCapacity = 32).
+def vision_buffer_pool_create(width: "i32", height: "i32", channels: "i32", fmt: "i32",
+                              layout: "i32", initial_prewarm: "i32",
+                              max_capacity: "i32") -> "VisionBufferPool":
+    pool = VisionBufferPool(width, height, channels, fmt, layout, max_capacity, 0, 0)
+    for i in range(initial_prewarm):
+        slot = _pool_alloc_slot(pool)
+        pool.free_slots.append(slot)
+    return pool
+
+
+def pool_slot_data(pool: "VisionBufferPool", slot: "i32") -> "list[f64]":
+    return pool.slot_data[slot]
+
+
+def pool_slot_element_count(pool: "VisionBufferPool", slot: "i32") -> "i32":
+    return pool.slot_w[slot] * pool.slot_h[slot] * pool.slot_c[slot]
+
+
+def _pool_slot_matches_template(pool: "VisionBufferPool", slot: "i32") -> "i32":
+    if pool.slot_w[slot] != pool.width:
+        return 0
+    if pool.slot_h[slot] != pool.height:
+        return 0
+    if pool.slot_c[slot] != pool.channels:
+        return 0
+    if pool.slot_fmt[slot] != pool.format:
+        return 0
+    if pool.slot_layout[slot] != pool.layout:
+        return 0
+    return 1
+
+
+def _pool_free_slot(pool: "VisionBufferPool", slot: "i32") -> "i32":
+    # Mirrors ImageBuffer.Dispose(): the backing list is released, the slot is
+    # marked not-in-use and is never handed out again.
+    # 2026-11-29: nested `list[list[f64]]` indexed assignment now works after
+    # the compiler fix in `compiler_bootstrap/compiler/il_codegen.tkv`
+    # (`_compile_index_store` + `_fpw_idx_assign`). Verified by
+    # tests\tkv\smoke_core.tkv: pool.rent / return / dispose all return 0.
+    d = []
+    pool.slot_data[slot] = d
+    pool.slot_in_use[slot] = 0
+    return 0
+
+
+# C# Rent(): take an idle buffer, or allocate one on demand.
+def vision_buffer_pool_rent(pool: "VisionBufferPool") -> "i32":
+    if pool.is_disposed == 1:
+        raise ValueError("VisionBufferPool has been disposed.")
+    n = len(pool.free_slots)
+    if n > 0:
+        slot = pool.free_slots[n - 1]
+        pool.free_slots = pool.free_slots[0:n - 1]
+        return slot
+    return _pool_alloc_slot(pool)
+
+
+# C# Return(buffer): keep the buffer if the pool has room and the geometry
+# matches, otherwise dispose it.
+def vision_buffer_pool_return(pool: "VisionBufferPool", slot: "i32") -> "i32":
+    if pool.is_disposed == 1:
+        _pool_free_slot(pool, slot)
+        return 0
+    if len(pool.free_slots) >= pool.max_capacity:
+        _pool_free_slot(pool, slot)
+        return 0
+    if _pool_slot_matches_template(pool, slot) == 0:
+        _pool_free_slot(pool, slot)
+        return 0
+    pool.slot_in_use[slot] = 0
+    pool.free_slots.append(slot)
+    return 0
+
+
+def vision_buffer_pool_dispose(pool: "VisionBufferPool") -> "i32":
+    if pool.is_disposed == 1:
+        return 0
+    pool.is_disposed = 1
+    for i in range(len(pool.free_slots)):
+        _pool_free_slot(pool, pool.free_slots[i])
+    pool.free_slots = []
+    return 0
+
+
+# ========================================================================
+# Batching/BatchOps
+# ========================================================================
+def stack_nchw_into(images_data: "list[list[f64]]", images_w: "list[i32]",
+                    images_h: "list[i32]", images_c: "list[i32]",
+                    images_layout: "list[i32]", batch: "ImageBuffer") -> "ImageBuffer":
+    batch_size = len(images_data)
+    if batch_size == 0:
+        raise ValueError("Cannot stack an empty list of images.")
+
+    width = images_w[0]
+    height = images_h[0]
+    channels = images_c[0]
+
+    # Shape consistency check; same order and same message as the C# loop.
+    for i in range(1, batch_size):
+        if images_w[i] != width or images_h[i] != height or images_c[i] != channels:
+            msg = "Image at index " + str(i) + " shape ("
+            msg = msg + str(images_w[i])
+            msg = msg + "x"
+            msg = msg + str(images_h[i])
+            msg = msg + "x"
+            msg = msg + str(images_c[i])
+            msg = msg + ") does not match index 0 ("
+            msg = msg + str(width)
+            msg = msg + "x"
+            msg = msg + str(height)
+            msg = msg + "x"
+            msg = msg + str(channels)
+            msg = msg + ")."
+            raise ValueError(msg)
+
+    if images_layout[0] != MEMORY_LAYOUT_CHW:
+        raise ValueError("StackNCHW requires planar CHW source images.")
+
+    # `batch` is caller-owned (see stack_nchw wrapper) so a hot batch loop does
+    # not allocate ~159 MB on every call.
+    single_image_floats = channels * height * width
+    for b in range(batch_size):
+        src = images_data[b]
+        base = b * single_image_floats
+        for i in range(single_image_floats):
+            v = src[i]
+            batch.data[base + i] = v
+
+    return batch
+
+
+# Allocating convenience wrapper (original signature).
+def stack_nchw(images_data: "list[list[f64]]", images_w: "list[i32]",
+               images_h: "list[i32]", images_c: "list[i32]",
+               images_layout: "list[i32]") -> "ImageBuffer":
+    batch = image_buffer_create_float32_nchw(len(images_w), images_c[0],
+                                             images_h[0], images_w[0])
+    return stack_nchw_into(images_data, images_w, images_h, images_c,
+                           images_layout, batch)
+
+
+# ========================================================================
+# Transforms/IVisionTransform contract
+# ========================================================================
+IVISION_TRANSFORM_MARKER = 1
+
+# The contract surface, spelled once so every transform module documents the
+# same two names. TV-1001 has no function pointers in this form, so these are
+# reference implementations used by ComposePipeline when it has nothing to bind.
+def transform_apply(input: "ImageBuffer", output: "ImageBuffer") -> "ImageBuffer":
+    raise ValueError("transform_apply is a contract; the calling transform module must implement it.")
+
+def transform_get_output_info(input_info: "ImageInfo") -> "ImageInfo":
+    raise ValueError("transform_get_output_info is a contract; the calling transform module must implement it.")
+
+
+# ========================================================================
+# Filters/IVisionFilter contract
+# ========================================================================
+IVISION_FILTER_MARKER = 1
+
+def filter_apply(input: "ImageBuffer", output: "ImageBuffer") -> "ImageBuffer":
+    raise ValueError("filter_apply is a contract; the calling filter module must implement it.")
+
+
+# ========================================================================
+# Codecs/IImageDecoder contract
+# ========================================================================
+IIMAGE_DECODER_MARKER = 1
+
+def decoder_decode_header(stream_data: "list[i32]") -> "ImageInfo":
+    raise ValueError("decoder_decode_header is a contract; the calling codec module must implement it.")
+
+def decoder_decode(stream_data: "list[i32]", target: "ImageBuffer") -> "ImageBuffer":
+    raise ValueError("decoder_decode is a contract; the calling codec module must implement it.")
+
+def decoder_decode_file_header(file_path: "str") -> "ImageInfo":
+    raise ValueError("decoder_decode_file_header is a contract; the calling codec module must implement it.")
+
+def decoder_decode_file(file_path: "str", target: "ImageBuffer") -> "ImageBuffer":
+    raise ValueError("decoder_decode_file is a contract; the calling codec module must implement it.")
+
+
+# ========================================================================
+# Codecs/IImageEncoder contract
+# ========================================================================
+IIMAGE_ENCODER_MARKER = 1
+
+# Default format of the C# interface and of ImageEncoder.
+ENCODER_DEFAULT_FORMAT = "bmp"
+
+def encoder_encode(buffer: "ImageBuffer", stream: "list[i32]", format: "str") -> "i32":
+    raise ValueError("encoder_encode is a contract; the calling codec module must implement it.")
+
+def encoder_encode_to_file(buffer: "ImageBuffer", file_path: "str") -> "i32":
+    raise ValueError("encoder_encode_to_file is a contract; the calling codec module must implement it.")
+
+def encoder_encode_to_bytes(buffer: "ImageBuffer", format: "str") -> "list[i32]":
+    raise ValueError("encoder_encode_to_bytes is a contract; the calling codec module must implement it.")

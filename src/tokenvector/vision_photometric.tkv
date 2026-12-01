@@ -1,0 +1,156 @@
+# Copyright (c) TokenVector Project. All rights reserved.
+# Licensed under the MIT License.
+#
+# TV-1001: TokenVector (`.tkv`) translation of the TokenVector.Vision
+# **Transforms/PhotometricTransforms** module.
+# Source of truth (reference implementation, 1:1 sections):
+#   Transforms/PhotometricTransforms
+#     ColorJitterTransform -> color_jitter_apply
+#       BrightnessFactor/ContrastFactor/SaturationFactor -> parameters
+#     AdjustGammaTransform -> adjust_gamma_lut / adjust_gamma_apply
+#       Gamma -> `gamma` parameter
+#     GrayscaleTransform   -> grayscale_apply
+#
+# Fidelity notes:
+#   - `stackalloc byte[256]` LUTs -> `list[f64]` LUTs of 256 entries. The C#
+#     LUT is a stack buffer; TV-1001 has no stackalloc, so the table is a local
+#     list rebuilt per call, which is what the C# code does per Apply anyway.
+#   - The ColorJitter LUT is built once per Apply and shared by R/G/B, exactly
+#     as in C# (all three tables receive the same `val`).
+#   - The saturation branch is entered when `channels == 3` AND
+#     `abs(SaturationFactor) > 0.001f`; both conditions are preserved.
+#   - Grayscale uses the integer ITU-R BT.601 approximation
+#     `(R*77 + G*150 + B*29) >> 8`. TV-1001 has no `>>` on the values used
+#     here, so it is written as `floor(sum / 256)`, which is bit-identical for
+#     the non-negative sums involved.
+#   - `MathF.Pow(x, invGamma)` -> the `pow` builtin, reached through a typed
+#     wrapper because TV-1001 resolves `pow` on typed parameters only.
+
+from tv import clamp_i32, abs_f64
+from tv import image_buffer_create, image_buffer_create_grayscale, image_buffer_info, buf_get, buf_set
+from tv import image_info_make
+
+
+# --- ColorJitterTransform -------------------------------------------------
+
+# C# builds rLut/gLut/bLut identically; the C# code assigns the same `val` to
+# all three, so one table is the faithful single-table form.
+def color_jitter_lut(brightness: "f64", contrast: "f64") -> "list[f64]":
+    b_mult = 1.0 + brightness
+    c_mult = 1.0 + contrast
+    lut = []
+    for i in range(256):
+        v = float(i)
+        v = v * b_mult
+        v = (v - 128.0) * c_mult + 128.0
+        rounded = v + 0.5
+        val = clamp_i32(int(rounded), 0, 255)
+        lut.append(float(val))
+    return lut
+
+
+def color_jitter_apply(input: "ImageBuffer", brightness: "f64", contrast: "f64",
+                       saturation: "f64") -> "ImageBuffer":
+    width = input.width
+    height = input.height
+    channels = input.channels
+
+    target = image_buffer_create(width, height, channels, input.format, input.layout)
+
+    b_mult = 1.0 + brightness
+    c_mult = 1.0 + contrast
+    s_mult = 1.0 + saturation
+
+    lut = color_jitter_lut(brightness, contrast)
+
+    use_saturation = 0
+    if channels == 3 and abs_f64(saturation) > 0.001:
+        use_saturation = 1
+
+    for y in range(height):
+        for x in range(width):
+            if use_saturation == 1:
+                r = lut[int(buf_get(input.data, input.stride_elems, input.origin_x,
+                                    input.origin_y, channels, x, y, 0))]
+                g = lut[int(buf_get(input.data, input.stride_elems, input.origin_x,
+                                    input.origin_y, channels, x, y, 1))]
+                b = lut[int(buf_get(input.data, input.stride_elems, input.origin_x,
+                                    input.origin_y, channels, x, y, 2))]
+
+                gray = 0.299 * r + 0.587 * g + 0.114 * b
+
+                vr = gray + (r - gray) * s_mult
+                vg = gray + (g - gray) * s_mult
+                vb = gray + (b - gray) * s_mult
+
+                buf_set(target.data, target.stride_elems, target.origin_x, target.origin_y,
+                        target.channels, x, y, 0, float(clamp_i32(int(vr + 0.5), 0, 255)))
+                buf_set(target.data, target.stride_elems, target.origin_x, target.origin_y,
+                        target.channels, x, y, 1, float(clamp_i32(int(vg + 0.5), 0, 255)))
+                buf_set(target.data, target.stride_elems, target.origin_x, target.origin_y,
+                        target.channels, x, y, 2, float(clamp_i32(int(vb + 0.5), 0, 255)))
+            else:
+                for c in range(channels):
+                    src = buf_get(input.data, input.stride_elems, input.origin_x,
+                                  input.origin_y, channels, x, y, c)
+                    buf_set(target.data, target.stride_elems, target.origin_x, target.origin_y,
+                            target.channels, x, y, c, lut[int(src)])
+    return target
+
+
+# --- AdjustGammaTransform -------------------------------------------------
+
+def _pow_f64(a: "f64", b: "f64") -> "f64":
+    return pow(a, b)
+
+
+# C# ctor: `_lut[i] = (byte)Math.Clamp((int)(MathF.Pow(i / 255.0f, invGamma) * 255.0f + 0.5f), 0, 255)`
+def adjust_gamma_lut(gamma: "f64") -> "list[f64]":
+    if gamma <= 0.0:
+        raise ValueError("Gamma must be positive.")
+    inv_gamma = 1.0 / gamma
+    lut = []
+    for i in range(256):
+        v = _pow_f64(i / 255.0, inv_gamma) * 255.0 + 0.5
+        lut.append(float(clamp_i32(int(v), 0, 255)))
+    return lut
+
+
+def adjust_gamma_apply(input: "ImageBuffer", gamma: "f64") -> "ImageBuffer":
+    lut = adjust_gamma_lut(gamma)
+    target = image_buffer_create(input.width, input.height, input.channels,
+                                 input.format, input.layout)
+    for y in range(input.height):
+        for x in range(input.width):
+            for c in range(input.channels):
+                src = buf_get(input.data, input.stride_elems, input.origin_x,
+                              input.origin_y, input.channels, x, y, c)
+                buf_set(target.data, target.stride_elems, target.origin_x, target.origin_y,
+                        target.channels, x, y, c, lut[int(src)])
+    return target
+
+
+# --- GrayscaleTransform ---------------------------------------------------
+
+def grayscale_output_info(input_info: "ImageInfo") -> "ImageInfo":
+    return image_info_make(input_info.width, input_info.height, 1, 1, 0, input_info.layout)
+
+# C# Apply: a 1-channel input is passed through unchanged (a copy).
+def grayscale_apply(input: "ImageBuffer") -> "ImageBuffer":
+    if input.channels == 1:
+        return input.clone()
+
+    target = image_buffer_create_grayscale(input.width, input.height)
+    for y in range(input.height):
+        for x in range(input.width):
+            r = buf_get(input.data, input.stride_elems, input.origin_x,
+                        input.origin_y, input.channels, x, y, 0)
+            g = buf_get(input.data, input.stride_elems, input.origin_x,
+                        input.origin_y, input.channels, x, y, 1)
+            b = buf_get(input.data, input.stride_elems, input.origin_x,
+                        input.origin_y, input.channels, x, y, 2)
+            # (R*77 + G*150 + B*29) >> 8, written as floor(sum / 256).
+            gray = floor((r * 77.0 + g * 150.0 + b * 29.0) / 256.0)
+            buf_set(target.data, target.stride_elems, target.origin_x, target.origin_y,
+                    target.channels, x, y, 0, gray)
+    return target

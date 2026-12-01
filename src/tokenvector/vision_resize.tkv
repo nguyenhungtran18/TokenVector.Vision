@@ -1,0 +1,283 @@
+# Copyright (c) TokenVector Project. All rights reserved.
+# Licensed under the MIT License.
+#
+# TV-1001: TokenVector (`.tkv`) translation of the TokenVector.Vision
+# **Transforms/ResizeTransform** module.
+# Source of truth (reference implementation, 1:1 sections):
+#   Transforms/ResizeTransform (sealed class ResizeTransform : IVisionTransform)
+#     ctor(targetWidth, targetHeight, mode = Bilinear)
+#                                        -> resize_validate
+#     GetOutputInfo                      -> resize_output_info
+#     Apply                              -> resize_apply
+#     ResizeBilinear                     -> resize_bilinear
+#     ResizeBicubic                      -> resize_bicubic
+#     CubicWeight                        -> resize_cubic_weight
+#     ResizeNearest                      -> resize_nearest
+#
+# Fidelity notes:
+#   - AVX2/FMA fast paths are removed. Once the 8-pixel vector bodies are gone,
+#     the C# `channels == 3` special case and the generic branch of
+#     ResizeBilinear are the same scalar expression, so they are represented by
+#     one loop. The multiplication/addition order is kept exactly (w00, w10,
+#     w01, w11 accumulated left-to-right), as is the `+ 0.5` round-half-up and
+#     the final clamp to [0, 255].
+#   - `stackalloc int/float[dstW]` tables -> local `list` tables built per call,
+#     in the same index order. Local lists are released at scope exit, so there
+#     is no `NativeMemory.Free` counterpart.
+#   - `float` (f32) C# arithmetic is carried in `f64`; all integer operands are
+#     widened with `float(...)` before mixing with floating point, because tkvc
+#     miscompiles mixed i32/f64 binary expressions.
+#   - `Math.Clamp(int, ...)` -> clamp_i32 from the `tv` core; `MathF.Floor` ->
+#     `floor`; `(int)` truncation -> `int(...)`.
+#   - The optional `mode = Bilinear` and `output = null` parameters do not
+#     exist in TV-1001: `mode` is always passed explicitly, and the
+#     `output ?? new ImageBuffer(outInfo)` branch is resolved by always
+#     allocating a fresh target (the path used by ComposePipeline).
+#   - `ArgumentOutOfRangeException` -> `ValueError` with the same condition;
+#     `ArgumentNullException.ThrowIfNull(input)` cannot be expressed because a
+#     typed parameter cannot be null.
+#   - GetOutputInfo preserves the C# reuse of the input format and layout,
+#     including the zero stride that the core converts to the computed default.
+
+from tv import clamp_i32, abs_f64
+from tv import image_info_make, image_buffer_create, image_buffer_info
+from tv import buf_row_base
+
+_INTERPOLATION_NEAREST = 0
+_INTERPOLATION_BILINEAR = 1
+_INTERPOLATION_BICUBIC = 2
+
+
+# C# ctor validation (ArgumentOutOfRangeException -> ValueError).
+def resize_validate(target_width: "i32", target_height: "i32") -> "i32":
+    if target_width <= 0:
+        raise ValueError("targetWidth must be positive.")
+    if target_height <= 0:
+        raise ValueError("targetHeight must be positive.")
+    return 1
+
+
+# C# GetOutputInfo.
+def resize_output_info(target_width: "i32", target_height: "i32",
+                       input_info: "ImageInfo") -> "ImageInfo":
+    return image_info_make(target_width, target_height, input_info.channels,
+                           input_info.format, 0, input_info.layout)
+
+
+# C# Apply: the default (Bilinear) and the unknown-mode fallback both land on
+# resize_bilinear, exactly as in the switch statement.
+def resize_apply(input: "ImageBuffer", target_width: "i32", target_height: "i32",
+                 mode: "i32") -> "ImageBuffer":
+    resize_validate(target_width, target_height)
+    if mode == _INTERPOLATION_NEAREST:
+        return resize_nearest(input, target_width, target_height)
+    if mode == _INTERPOLATION_BILINEAR:
+        return resize_bilinear(input, target_width, target_height)
+    if mode == _INTERPOLATION_BICUBIC:
+        return resize_bicubic(input, target_width, target_height)
+    return resize_bilinear(input, target_width, target_height)
+
+
+# C# ResizeBilinear(src, dst); the target is allocated from GetOutputInfo.
+def resize_bilinear(input: "ImageBuffer", target_width: "i32",
+                    target_height: "i32") -> "ImageBuffer":
+    resize_validate(target_width, target_height)
+    out_info = resize_output_info(target_width, target_height,
+                                  image_buffer_info(input))
+    target = image_buffer_create(out_info.width, out_info.height,
+                                 out_info.channels, out_info.format,
+                                 out_info.layout)
+
+    src_w = input.width
+    src_h = input.height
+    dst_w = target.width
+    dst_h = target.height
+    channels = input.channels
+
+    scale_x = float(src_w) / float(dst_w)
+    scale_y = float(src_h) / float(dst_h)
+
+    x0_table = []
+    x1_table = []
+    ax_table = []
+    for x in range(dst_w):
+        src_x = (float(x) + 0.5) * scale_x - 0.5
+        x0 = int(floor(src_x))
+        x1 = x0 + 1
+        ax = src_x - float(x0)
+        x0_table.append(clamp_i32(x0, 0, src_w - 1))
+        x1_table.append(clamp_i32(x1, 0, src_w - 1))
+        ax_table.append(ax)
+
+    for y in range(dst_h):
+        src_y = (float(y) + 0.5) * scale_y - 0.5
+        y0 = clamp_i32(int(floor(src_y)), 0, src_h - 1)
+        y1 = clamp_i32(y0 + 1, 0, src_h - 1)
+        ay = src_y - float(y0)
+        w0 = 1.0 - ay
+        w1 = ay
+
+        src_base0 = buf_row_base(input.stride_elems, input.origin_x,
+                                 input.origin_y, channels, y0)
+        src_base1 = buf_row_base(input.stride_elems, input.origin_x,
+                                 input.origin_y, channels, y1)
+        dst_base = buf_row_base(target.stride_elems, target.origin_x,
+                                target.origin_y, channels, y)
+
+        for x in range(dst_w):
+            off0 = x0_table[x] * channels
+            off1 = x1_table[x] * channels
+            ax = ax_table[x]
+            ax0 = 1.0 - ax
+
+            w00 = w0 * ax0
+            w10 = w0 * ax
+            w01 = w1 * ax0
+            w11 = w1 * ax
+
+            dst_idx = x * channels
+            for c in range(channels):
+                p00 = input.data[src_base0 + off0 + c] * w00
+                p10 = input.data[src_base0 + off1 + c] * w10
+                p01 = input.data[src_base1 + off0 + c] * w01
+                p11 = input.data[src_base1 + off1 + c] * w11
+                val = p00 + p10
+                val = val + p01
+                val = val + p11
+                target.data[dst_base + dst_idx + c] = float(
+                    clamp_i32(int(val + 0.5), 0, 255))
+    return target
+
+
+# C# CubicWeight(t), Catmull-Rom parameter a = -0.5. The multiplication chain
+# is written in the same left-to-right order as the C# expression.
+def resize_cubic_weight(t: "f64") -> "f64":
+    a = -0.5
+    at = abs_f64(t)
+    if at <= 1.0:
+        v = (a + 2.0) * at
+        v = v * at
+        v = v * at
+        v2 = (a + 3.0) * at
+        v2 = v2 * at
+        return v - v2 + 1.0
+    if at < 2.0:
+        v = a * at
+        v = v * at
+        v = v * at
+        v2 = 5.0 * a * at
+        v2 = v2 * at
+        v3 = 8.0 * a * at
+        return v - v2 + v3 - 4.0 * a
+    return 0.0
+
+
+# C# ResizeBicubic(src, dst); `wx`, `wy`, `px`, `py` are the 4-entry stackalloc
+# scratch arrays, kept as fixed-size local lists reloaded per row/column.
+def resize_bicubic(input: "ImageBuffer", target_width: "i32",
+                   target_height: "i32") -> "ImageBuffer":
+    resize_validate(target_width, target_height)
+    out_info = resize_output_info(target_width, target_height,
+                                  image_buffer_info(input))
+    target = image_buffer_create(out_info.width, out_info.height,
+                                 out_info.channels, out_info.format,
+                                 out_info.layout)
+
+    src_w = input.width
+    src_h = input.height
+    dst_w = target.width
+    dst_h = target.height
+    channels = input.channels
+
+    scale_x = float(src_w) / float(dst_w)
+    scale_y = float(src_h) / float(dst_h)
+
+    wx = [0.0, 0.0, 0.0, 0.0]
+    wy = [0.0, 0.0, 0.0, 0.0]
+    px = [0, 0, 0, 0]
+    py = [0, 0, 0, 0]
+
+    for y in range(dst_h):
+        src_y = (float(y) + 0.5) * scale_y - 0.5
+        iy = int(floor(src_y))
+        fy = src_y - float(iy)
+
+        wy[0] = resize_cubic_weight(fy + 1.0)
+        wy[1] = resize_cubic_weight(fy)
+        wy[2] = resize_cubic_weight(fy - 1.0)
+        wy[3] = resize_cubic_weight(fy - 2.0)
+
+        py[0] = clamp_i32(iy - 1, 0, src_h - 1)
+        py[1] = clamp_i32(iy, 0, src_h - 1)
+        py[2] = clamp_i32(iy + 1, 0, src_h - 1)
+        py[3] = clamp_i32(iy + 2, 0, src_h - 1)
+
+        dst_base = buf_row_base(target.stride_elems, target.origin_x,
+                                target.origin_y, channels, y)
+
+        for x in range(dst_w):
+            src_x = (float(x) + 0.5) * scale_x - 0.5
+            ix = int(floor(src_x))
+            fx = src_x - float(ix)
+
+            wx[0] = resize_cubic_weight(fx + 1.0)
+            wx[1] = resize_cubic_weight(fx)
+            wx[2] = resize_cubic_weight(fx - 1.0)
+            wx[3] = resize_cubic_weight(fx - 2.0)
+
+            px[0] = clamp_i32(ix - 1, 0, src_w - 1)
+            px[1] = clamp_i32(ix, 0, src_w - 1)
+            px[2] = clamp_i32(ix + 1, 0, src_w - 1)
+            px[3] = clamp_i32(ix + 2, 0, src_w - 1)
+
+            dst_idx = x * channels
+            for c in range(channels):
+                sum_val = 0.0
+                for m in range(4):
+                    row_base = buf_row_base(input.stride_elems, input.origin_x,
+                                            input.origin_y, channels, py[m])
+                    row_sum = 0.0
+                    for n in range(4):
+                        row_sum = (row_sum
+                                   + input.data[row_base + px[n] * channels + c] * wx[n])
+                    sum_val = sum_val + row_sum * wy[m]
+                target.data[dst_base + dst_idx + c] = float(
+                    clamp_i32(int(sum_val + 0.5), 0, 255))
+    return target
+
+
+# C# ResizeNearest(src, dst); `xMap` is the stackalloc int[dstW] lookup table.
+def resize_nearest(input: "ImageBuffer", target_width: "i32",
+                   target_height: "i32") -> "ImageBuffer":
+    resize_validate(target_width, target_height)
+    out_info = resize_output_info(target_width, target_height,
+                                  image_buffer_info(input))
+    target = image_buffer_create(out_info.width, out_info.height,
+                                 out_info.channels, out_info.format,
+                                 out_info.layout)
+
+    src_w = input.width
+    src_h = input.height
+    dst_w = target.width
+    dst_h = target.height
+    channels = input.channels
+
+    scale_x = float(src_w) / float(dst_w)
+    scale_y = float(src_h) / float(dst_h)
+
+    x_map = []
+    for x in range(dst_w):
+        x_map.append(clamp_i32(int(float(x) * scale_x), 0, src_w - 1))
+
+    for y in range(dst_h):
+        src_y = clamp_i32(int(float(y) * scale_y), 0, src_h - 1)
+        src_base = buf_row_base(input.stride_elems, input.origin_x,
+                                input.origin_y, channels, src_y)
+        dst_base = buf_row_base(target.stride_elems, target.origin_x,
+                                target.origin_y, channels, y)
+        for x in range(dst_w):
+            src_x = x_map[x] * channels
+            dst_x = x * channels
+            for c in range(channels):
+                target.data[dst_base + dst_x + c] = input.data[src_base + src_x + c]
+    return target

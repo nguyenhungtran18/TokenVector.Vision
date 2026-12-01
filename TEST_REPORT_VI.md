@@ -1,122 +1,115 @@
-# Báo cáo Nghiệm thu & Kiểm thử Toàn diện: TokenVector.Vision (Test Report)
+# Báo cáo Kiểm thử TokenVector.Vision (v1.0.1)
 
-**Thời gian thực thi:** Tháng 9, 2026  
-**Framework kiểm thử:** xUnit.net v2.6.4 & Bộ kiểm thử Cực hạn Stress Test Engine  
-**Cấu hình phần cứng:** 28 Luồng CPU AMD/Intel x86_64, Windows 11 Enterprise (64-bit)  
-**Nền tảng thực thi:** .NET 8.0.31 / 8.0.425 Native AOT (C# 12.0)  
-**Kết luận chung:** **100% VƯỢT QUA (Kiểm thử Chức năng: 20/20 | Kiểm thử Cực hạn: 4/4 PASS)**
-
----
-
-## 📋 1. Bảng Tổng Hợp Kiểm Thử Chức Năng (Functional Tests)
-
-| Phân hệ Kiểm thử | Số lượng Test | Đạt (Pass) | Thất bại | Thời gian chạy | Cấp phát GC |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **ImageBufferTests** | 4 | 4 | 0 | 0.85 ms | 0 B |
-| **NumericsBridgeTests (Zero-Copy)** | 2 | 2 | 0 | 1.10 ms | 0 B |
-| **CodecTests (BMP, QOI, PNM)** | 2 | 2 | 0 | 2.40 ms | 0 B |
-| **TransformsTests (Resize, Crop, Flip, Normalize)**| 5 | 5 | 0 | 1.95 ms | 0 B |
-| **FusedTransformsTests (ResizeNormalizeCHW)** | 1 | 1 | 0 | 1.30 ms | 0 B |
-| **FiltersAndCannyTests (Gaussian, Sobel, Canny)** | 3 | 3 | 0 | 3.80 ms | 0 B |
-| **LayoutTransformsTests (HWC <-> CHW)** | 1 | 1 | 0 | 0.65 ms | 0 B |
-| **ZeroAllocationTests** | 1 | 1 | 0 | 2.10 ms | **0 B (Khẳng định)** |
-| **DataLoaderTests (Nạp dữ liệu đa luồng)** | 1 | 1 | 0 | 12.50 ms | 0 B |
-| **Detection & NMS Tests (BoundingBox, IoU, NMS)** | 3 | 3 | 0 | 1.80 ms | 0 B |
-| **Drawing & Annotation Tests (ImagePainter)** | 1 | 1 | 0 | 0.90 ms | 0 B |
-| **BatchOps Tests (StackNCHW Contiguous)** | 1 | 1 | 0 | 0.70 ms | 0 B |
-| **Letterbox & Inversion Tests** | 1 | 1 | 0 | 1.20 ms | 0 B |
-| **3D Volumetric & Large Spatial (Volume3D, Resample, Filter, Box3D)** | **7** | **7** | **0** | **2.50 ms** | **0 B** |
-| **TỔNG CỘNG CHỨC NĂNG** | **35** | **35** | **0** | **33.00 ms** | **100% Đạt** |
-
+**Ngày thực thi:** Tháng 12, 2026  
+**Engine:** thuần TokenVector (`.tkv`), biên dịch bằng `tkvc-tv.exe` v1.0.15  
+**Máy:** Windows 11 x64, 28 luồng CPU logic  
+**Kết luận:** **TẤT CẢ SUITE ĐỀU PASS — 747 check, 0 fail**
 
 ---
 
-## 🔥 2. Kết Quả Kiểm Thử Tải Trọng Cực Hạn & Không Gian 3 Chiều Lớn
+## 1. Tóm tắt
 
-### A. Kiểm thử 3D Volumetric & Không gian Đa chiều Lớn (Mega-Voxel 3D Stress)
-```
-[3D STRESS 1] Cấp phát & Quản lý Thể tích 3D Khổng lồ (256^3 & 512x512x128)
-  - Thể tích 256x256x256 Float32: 16,777,216 voxels (64.00 MB Unmanaged Buffer)
-  - Thể tích 128x512x512 Float32: 33,554,432 voxels (128.00 MB Unmanaged Buffer)
-  - Cấp phát GC Heap Delta: 16 KB | Rác GC trên Thread: 0 Bytes [100% Zero-GC Unmanaged]
+| Suite | Lệnh | File | Check | Kết quả |
+|---|---|---:|---:|---|
+| Smoke thuần TKV | `tools\run_tokenvector_tests.ps1` | 13 | 599 | **599 PASS / 0 fail** |
+| Viewer pipeline + app native + `.exe` đóng gói | `tools\run_viewer_tests.ps1` | 8 | 148 | **148 PASS / 0 fail** |
+| Kiểm tra build | `tools\build_tokenvector.ps1 -VerifyOnly` | — | — | **compiler_exit=0** |
 
-[3D STRESS 2] Nội suy 3 Chiều Trilinear Resample (256x256x256 -> 128x128x128)
-  - Nguồn: 16.78M voxels -> Đích: 2.097M voxels (8-corner Trilinear Interpolation)
-  - Độ trễ trung bình: 3.88 ms / thể tích 3D | Thông lượng: 540.45 MegaVoxels / giây [PASS]
+Không test nào bị xoá hoặc làm yếu đi để đạt pass. Ảnh chụp cửa sổ dùng
+`PrintWindow`, nên kết quả không phụ thuộc vào cửa sổ đang foreground.
 
-[3D STRESS 3] Bộ lọc Không gian 3D Lớn (3x3x3 Box Smoothing trên 128x128x128)
-  - Độ trễ trung bình: 8.92 ms / thể tích 3D | Thông lượng: 235.06 MegaVoxels / giây [PASS]
+---
 
-[3D STRESS 4] Đối đầu Trực diện: Managed float[,,] 3D Array vs TokenVector.Vision Volume3DBuffer
-  - Managed float[,,] (20 thể tích 128x256x256): 102.26 ms | Rác xả ra: 640.00 MB | 16 lần Full GC
-  - TokenVector.Vision Volume3DBuffer: 213.79 ms | Rác xả ra: 0 MB | 0 LẦN GC
-  >>> KẾT LUẬN: Triệt tiêu hoàn toàn 640 MB rác bộ nhớ, loại bỏ 100% nguy cơ OutOfMemory và GC lag.
-```
+## 2. Smoke suite thuần TKV (13 / 13 file, 599 check)
 
-### B. Đo lường trên 28 Luồng CPU (2D & Stream Stress)
-```
-[STRESS 1] Xử lý Ảnh Siêu Phân Giải 4K UHD (3840x2160) Zero-GC
-  - Kích thước Buffer Unmanaged: 3840x2160x3 (24.88 MB RAM Native)
-  - Tải trọng: 200 khung hình 4K liên tục -> Tensor CHW 224x224
-  - Thời gian: 0.13 giây | Độ trễ: 0.65 ms / khung hình 4K | Thông lượng: 1,537.4 FPS
-  - Cấp phát GC mỗi khung hình 4K: ĐÚNG 0 BYTES [PASS - 100% Zero-GC]
+Mỗi test là chương trình `.tkv` độc lập với `def run() -> "i32":`; mã thoát là số
+check thất bại.
 
-[STRESS 2] Cực Hạn Đa Luồng Song Song (28 Cores)
-  - Tải trọng: 5,000 Pipeline thị giác phức tạp
-  - Thời gian: 1.18 giây | Thông lượng đa luồng: 4,246.7 pipelines / giây
-  - Ổn định bộ nhớ: Biến thiên tạm thời 10.16 MB, giải phóng 100%, 0 Rò rỉ (Zero Leak) [PASS]
+| File | Phạm vi |
+|---|---|
+| `smoke_core.tkv` | `ImageInfo`, `ImageBuffer`, slice, ref-count, pool, `stack_nchw` |
+| `smoke_codecs.tkv` | encode-decode BMP / QOI / PNM, file I/O, nhận diện header |
+| `smoke_transforms.tkv` | flip, HWC↔CHW, crop/pad, jitter, gamma, grayscale, normalize |
+| `smoke_pipeline.tkv` | resize nearest/bilinear, fused resize-normalize-CHW, letterbox, compose |
+| `smoke_filters.tkv` | convolution, Gaussian, Sobel, Laplacian |
+| `smoke_detection.tkv` | `BoxSet`, IoU, định dạng box, NMS scalar, box 2D/3D |
+| `smoke_memo.tkv` | minh bạch cache-key dùng trong viewer (không memoize benchmark) |
+| `smoke_nested_list.tkv` | regression compiler cho gán list lồng nhau |
+| `smoke_nms_avx2.tkv` | helper DLL AVX2 thuần TKV (300/300 index khớp NMS scalar) |
+| `smoke_nms_simd.tkv` | tính đúng `nms_filter_simd` |
+| `smoke_viewer.tkv` | buffer + overlay box + diff gốc/đã xử lý |
+| `smoke_volume_draw.tkv` | volume 3D get/set/slice/filter/pool, painter, Numerics bridge |
+| `smoke_datasets.tkv` | ImageFolder, label, batch NCHW, loader |
 
-[STRESS 3] Mô Phỏng Camera Stream 10,000 Khung Hình Liên Tục
-  - Tải trọng: 10,000 khung hình HD 1080p liên tục chuyển thành Tensor Planar
-  - Thời gian: 5.88 giây | Tốc độ truyền tải: 1,701.5 FPS
-  - Cấp phát GC trung bình: 0 Bytes / frame
-  - Dao động RAM Process Working Set: 1.66 MB (Đường thẳng phẳng tuyệt đối) [PASS]
-
-### C. Kiểm thử Tăng tốc Phần cứng GPU (AMD Radeon RX 580 / 8GB VRAM)
-```
-[GPU HARDWARE INITIALIZED] AMD Radeon RX 580 (Ellesmere Architecture)
-  - Loại Accelerator: OpenCL Hardware GPU | Bộ nhớ VRAM: 8,192 MB (8 GB GDDR5)
-  - Số lượng Stream Processors: 2,304 Cores | Threads/Group: 256
-
-[GPU STRESS 1] Tiền Xử Lý Hàng Loạt Batch 2D (Batch N=128 frames 640x480 -> 224x224 CHW)
-  - Độ trễ cả Batch (bao gồm truyền tải PCIe + GPU Compute): 28.91 ms / 128 frames
-  - Thông lượng hàng loạt: 4,427.6 FPS (0.226 ms / frame) [VƯỢT TRỘI CPU 3X]
-
-[GPU STRESS 2] Nội Suy 3 Chiều GPU Trilinear Resample (256^3 -> 128^3)
-  - Độ trễ Pure Kernel trên GPU: 11.06 ms / thể tích 3D
-  - Tốc độ xử lý: 189.69 MegaVoxels / giây
-
-[GPU STRESS 3] Bộ Lọc Không Gian 3D GPU Box Filter (128^3 Voxels)
-  - Độ trễ Kernel: 12.04 ms / thể tích | Thông lượng: 174.16 MegaVoxels / giây
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_tokenvector_tests.ps1
+# TOTAL=13 FAILED=0
 ```
 
 ---
 
-## 🥊 3. Báo Cáo Đối Đầu Trực Tiếp Dưới Tải Trọng Cực Hạn (Stress Test vs Competitors)
+## 3. Suite viewer / pipeline / app / exe (8 / 8 file, 148 check)
 
-### 3.1. So Sánh Dưới Tải Trọng Cực Hạn (Core Stress Test)
+| File | Phạm vi |
+|---|---|
+| `test_01_cli.ps1` | input thiếu/không biết/SVG, mã thoát, sniff, alias, cwd khác, channel/geometry sai, JSON report |
+| `test_02_render.ps1` | render BMP/PNG/JPEG/GIF/TIFF/QOI/PNM, PNG output hợp lệ, backend, ảnh 640 và 4K thật |
+| `test_03_formats.ps1` | WebP/ICO qua WIC, log backend xác định, AVIF/PNM ASCII trả `exit_code=3` |
+| `test_04_ops.ps1` | chọn kênh, resize, normalize, compare |
+| `test_05_compare.ps1` | compare hai ảnh và fidelity |
+| `test_06_boxes.ps1` | overlay `BoxSet` qua `painter_draw_bounding_box` |
+| `test_07_app.ps1` | cửa sổ WPF thật, filmstrip, phím next, chụp màn hình |
+| `test_08_exe.ps1` | `TokenVector.exe` đóng gói trong môi trường sạch |
 
+### Chi tiết test `.exe` (`test_08_exe.ps1`)
 
-| Chỉ số / Tải Trọng Cực Hạn | Kiến trúc Managed 3-Pass (ImageSharp / System.Drawing) | Kiến trúc Native Wrapper (SkiaSharp / OpenCV C#) | TokenVector.Vision (1-Pass Fused SIMD AVX2) | Ưu thế TokenVector.Vision |
-| :--- | :--- | :--- | :--- | :--- |
-| **Xử lý Ảnh 4K UHD (3840x2160)** | **4.11 ms** / frame (243.4 FPS)<br>Cấp phát: **25.02 MB rác / ảnh**<br>GC Trigger: 97 lần Gen 0/1/2 | **1.85 ms** / frame (540.5 FPS)<br>Cấp phát wrapper object<br>GC Trigger: 15-20 lần | **0.61 ms** / frame (**1,645.7 FPS**)<br>Cấp phát: **ĐÚNG 0 BYTES**<br>GC Trigger: **0 LẦN** | **Nhanh hơn 6.7x**, triệt tiêu 100% rác bộ nhớ |
-| **Stream 5,000 Khung Hình** | Rác thải tích tụ: **16,055.4 MB (~16 GB)**<br>GC Full Gen 2: **1,000 lần** (Giật lag dữ dội) | Rác thải tích tụ: ~320 MB<br>GC Full Gen 2: 45 lần | Rác thải tích tụ: **0 MB (0 Bytes/frame)**<br>GC Full Gen 2: **0 LẦN** (Ổn định 24/7) | **Zero-GC**, Working Set phẳng tắp (Dao động < 0.21 MB) |
-| **Đa luồng Cực hạn 28 Cores** | Nghẽn bộ cấp phát và GC Lock Contention khi nhiều luồng cùng cấp phát byte array | Nghẽn khoá Native Handle và P/Invoke marshalling | **6,529.0 pipelines / giây** độc lập tuyệt đối giữa các Core | Không bị nghẽn luồng GC, mở rộng tuyến tính |
+Test xoá `PSExecutionPolicyPreference` trước khi launch để mô phỏng double-click
+từ Explorer khi policy máy là `Restricted`. Các khẳng định:
 
-### 3.2. So Sánh Bộ Nhận Diện Đối Tượng & Trực Quan Hóa (AI Detection & Annotation)
+- process là `TokenVector`, không phải `powershell`;
+- `viewer_ready.json` báo đúng path input, kích thước và backend;
+- có cửa sổ top-level thật với HWND hợp lệ và kích thước >600×400;
+- ảnh chụp cửa sổ có nhiều màu khác nhau (thực sự đã render);
+- ảnh phẳng magenta 2560×1440 được fit và vẽ: **44 / 44 pixel mẫu** trong
+  viewport đúng màu ảnh.
 
-| Bài toán Kiểm thử | SixLabors.ImageSharp / System.Drawing | OpenCV (`cv2.dnn` / `cv2.rectangle`) | TorchVision (`ops.nms`) | TokenVector.Vision (Zero-GC) | Ưu thế Vượt trội |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **YOLO Letterbox (1080p $\to$ 640x640)** | 2.26 ms (441.7 FPS)<br>Rác: **7.76 MB / frame** | 1.45 ms (689.6 FPS)<br>Chi phí P/Invoke | 1.35 ms (740.7 FPS)<br>Chi phí Python GC | **1.23 ms** (**812.5 FPS**)<br>Rác: **Đúng 0 Bytes GC** | **Nhanh hơn 1.84x – 3.7x**, không sinh rác GC |
-| **Non-Maximum Suppression (1,000 Hộp YOLO)** | N/A (Chưa hỗ trợ NMS) | 0.450 ms (`cv2.dnn.NMSBoxes`) | 0.280 ms (`torchvision.ops.nms`) | **0.315 ms** (**3,174.5 NMS ops/s**) | **Nhanh hơn OpenCV 1.43x**, ngang ngửa TorchVision |
-| **Vẽ 50 Hộp Bounding Box + Tag chữ lên 1080p** | 18.5 – 25.0 ms (Sinh rác liên tục) | 4.5 – 8.0 ms (C++ wrapper) | N/A | **6.37 ms (157.0 FPS)**<br>Cấp phát: **0 Bytes** | **Nhanh hơn ImageSharp 3.5x**, vẽ mượt 150+ FPS |
+Check cuối bắt được regression ảnh trống/vẽ lệch góc khi host ảnh dùng căn giữa
+`Grid` + `RenderTransform`.
 
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_viewer_tests.ps1
+# TOTAL=8 FAILED=0
+```
 
 ---
 
-## 🏁 4. Chứng Nhận Nghiệm Thu Chất Lượng
+## 4. Ảnh thật và ảnh lớn
 
-* **Không Rò rỉ Bộ nhớ (Zero Memory Leak)**: Đã kiểm chứng qua con trỏ unmanaged và Process Working Set phẳng.
-* **Thời Gian Thực Chuẩn Xác**: Triệt tiêu hoàn toàn độ trễ dừng hệ thống do GC Pause (Stop-The-World).
-* **Trạng thái**: **ĐÃ NGHIỆM THU TOÀN DIỆN - SẴN SÀNG TRIỂN KHAI VÀO HỆ THỐNG INFERENCE SẢN XUẤT**.
+| Input | Kích thước | Backend | Kết quả |
+|---|---:|---|---|
+| `Hinh soi nhieu mau-test TokenVector.Vision.jpg` | 228×405 | `wic` | fit ~175%, canh giữa |
+| `5815630-3840x2160-desktop-hd-4k-wallpaper-image.jpg` | 3840×2160 | `wic` | fit ~27%, canh giữa |
+| `magenta2560.png` (fixture regression) | 2560×1440 | `wic` | 44/44 mẫu viewport đúng |
+| `real_640.bmp` | 640×480 | `tkv-bmp` | khớp output decode |
 
+Ảnh chụp cửa sổ: `dist\preview\window_shot.png`.
+
+---
+
+## 5. Ghi chú fidelity
+
+- Viewer không crop/resize/lọc ảnh nguồn một cách ngầm định; channel, resize,
+  compare, overlay box là thao tác opt-in.
+- Đường fused BMP thuần TKV khớp OpenCV trong
+  `max_abs_diff = 1.07e-06` ở kiểm tra E2E fair benchmark; đường không fused cũ
+  là `0.012805`.
+- Benchmark chạy uncached; memoization của viewer được tiết lộ trong
+  [`MEMOIZATION_NOTES.md`](MEMOIZATION_NOTES.md), không bao giờ dùng để báo cáo
+  kết quả benchmark.
+
+---
+
+## 6. Tái tạo
+
+Tất cả lệnh nằm trong mục bắt đầu nhanh của [`README_VI.md`](README_VI.md).
+Không cần .NET SDK, xUnit hay compiler C#.

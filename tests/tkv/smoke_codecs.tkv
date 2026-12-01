@@ -1,0 +1,52 @@
+# -*- coding: utf-8 -*-
+# TokenVector.Vision -> .tkv port: Codecs (BMP / QOI / PPM) smoke test.
+# Exit code 0 = all checks passed.
+
+def check_i32(name: "str", got: "i32", want: "i32") -> "i32":
+    if got == want:
+        print("PASS " + name)
+        return 0
+    print("FAIL " + name + " got=" + str(got) + " want=" + str(want))
+    return 1
+
+
+def run() -> "i32":
+    fails = 0
+
+    src = image_buffer_create_rgb(2, 2)
+    v = 10.0
+    for y in range(2):
+        for x in range(2):
+            for c in range(3):
+                buf_set(src.data, src.stride_elems, 0, 0, 3, x, y, c, v)
+            v = v + 10.0
+
+    bmp = codec_encode_to_bytes(src, "bmp")
+    info = codec_decode_header(bmp)
+    fails = fails + check_i32("bmp.header.w", info.width, 2)
+    fails = fails + check_i32("bmp.header.h", info.height, 2)
+    fails = fails + check_i32("bmp.header.c", info.channels, 3)
+    dec = codec_decode_new(bmp)
+    fails = fails + check_i32("bmp.pixel", int(buf_get(dec.data, dec.stride_elems, 0, 0, 3, 1, 1, 0)), 40)
+
+    qoi = codec_encode_to_bytes(src, "qoi")
+    qinfo = codec_decode_header(qoi)
+    fails = fails + check_i32("qoi.header.w", qinfo.width, 2)
+    qdec = codec_decode_new(qoi)
+    fails = fails + check_i32("qoi.pixel", int(buf_get(qdec.data, qdec.stride_elems, 0, 0, 3, 0, 1, 0)), 30)
+
+    ppm = codec_encode_to_bytes(src, "ppm")
+    fails = fails + check_i32("ppm.nonempty", len(ppm) > 10, 1)
+    pinfo = codec_decode_header(ppm)
+    fails = fails + check_i32("ppm.header.w", pinfo.width, 2)
+
+    tmp = path_join(os_getenv("TEMP"), "tkv_vision_codec_smoke.bmp")
+    rc = codec_encode_to_file(src, tmp)
+    fails = fails + check_i32("encode_to_file", rc, 0)
+    fdec = codec_decode_file_new(tmp)
+    fails = fails + check_i32("decode_file_new.w", fdec.width, 2)
+    rc = os_remove(tmp)
+    fails = fails + check_i32("cleanup", rc, 1)
+
+    print("smoke_codecs fails=" + str(fails))
+    return fails

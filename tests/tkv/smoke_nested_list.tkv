@@ -1,0 +1,36 @@
+# -*- coding: utf-8 -*-
+# Regression test for the compiler enhancement described in
+# D:\TokenVector\Release\compiler_bootstrap\compiler\il_codegen.tkv:
+# assigning a list into `list[list[i32]]` no longer throws OverflowException.
+# Exit code 0 = PASS.
+
+class Grid:
+    rows: "list[list[i32]]"
+
+    def __init__(self):
+        self.rows = []
+
+
+def check_i32(name: "str", got: "i32", want: "i32") -> "i32":
+    if got == want:
+        print("PASS " + name)
+        return 0
+    print("FAIL " + name + " got=" + str(got) + " want=" + str(want))
+    return 1
+
+
+def run() -> "i32":
+    fails = 0
+    g = Grid()
+    g.rows.append([])
+    g.rows.append([])
+
+    a = [1, 2, 3]
+    g.rows[0] = a
+    fails = fails + check_i32("nested_i32_var", g.rows[0][2], 3)
+
+    g.rows[1] = [4, 5, 6]
+    fails = fails + check_i32("nested_i32_literal", g.rows[1][1], 5)
+
+    print("smoke_nested_list fails=" + str(fails))
+    return fails

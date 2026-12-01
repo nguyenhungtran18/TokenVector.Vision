@@ -1,0 +1,99 @@
+# Copyright (c) TokenVector Project. All rights reserved.
+# Licensed under the MIT License.
+#
+# TV-1001: TokenVector (`.tkv`) translation of the TokenVector.Vision
+# **Transforms/LayoutTransforms** module.
+# Source of truth (reference implementation, 1:1 sections):
+#   Transforms/LayoutTransforms (sealed class LayoutTransforms
+#                               : IVisionTransform)
+#     TargetLayout / ToCHW / ToHWC -> `target_layout` parameter
+#     GetOutputInfo                 -> layout_output_info
+#     Apply                         -> layout_apply
+#     TransposeHwcToChw             -> layout_transpose_hwc_to_chw
+#     TransposeChwToHwc             -> layout_transpose_chw_to_hwc
+#
+# Fidelity notes:
+#   - The class is a single-value wrapper over `MemoryLayout`, so the layout
+#     becomes an explicit parameter; `MEMORY_LAYOUT_CHW` / `MEMORY_LAYOUT_HWC`
+#     replace the `ToCHW` / `ToHWC` static singletons.
+#   - The C# `Apply` first checks `input.Layout == TargetLayout` and returns a
+#     copy in that case. That branch is preserved.
+#   - The 8-bit source path scales by 1/255; the float source path does not.
+#     Both are kept distinct exactly as in the C# kernels.
+
+from tv import image_info_make, image_buffer_create, image_buffer_info
+from tv import buf_get, buf_set
+
+_LAYOUT_HWC = 0
+_LAYOUT_CHW = 1
+_PIX_FLOAT32_PLANAR = 12
+_PIX_FLOAT32_RGB = 11
+
+
+def layout_output_info(input_info: "ImageInfo", target_layout: "i32") -> "ImageInfo":
+    fmt = _PIX_FLOAT32_RGB
+    if target_layout == _LAYOUT_CHW:
+        fmt = _PIX_FLOAT32_PLANAR
+    return image_info_make(input_info.width, input_info.height, input_info.channels,
+                           fmt, 0, target_layout)
+
+
+# TransposeHwcToChw: interleaved [H, W, C] -> planar [C, H, W].
+def layout_transpose_hwc_to_chw(input: "ImageBuffer") -> "ImageBuffer":
+    w = input.width
+    h = input.height
+    c = input.channels
+    plane_size = w * h
+
+    out_info = layout_output_info(image_buffer_info(input), _LAYOUT_CHW)
+    target = image_buffer_create(w, h, c, out_info.format, _LAYOUT_CHW)
+
+    for y in range(h):
+        row_offset = y * w
+        for x in range(w):
+            pixel_idx = row_offset + x
+            for ch in range(c):
+                raw = buf_get(input.data, input.stride_elems, input.origin_x,
+                              input.origin_y, c, x, y, ch)
+                v = raw
+                if input.is_float != 1:
+                    v = raw * (1.0 / 255.0)
+                target.data[ch * plane_size + pixel_idx] = v
+    return target
+
+
+# TransposeChwToHwc: planar [C, H, W] -> interleaved [H, W, C].
+def layout_transpose_chw_to_hwc(input: "ImageBuffer") -> "ImageBuffer":
+    w = input.width
+    h = input.height
+    c = input.channels
+    plane_size = w * h
+
+    out_info = layout_output_info(image_buffer_info(input), _LAYOUT_HWC)
+    target = image_buffer_create(w, h, c, out_info.format, _LAYOUT_HWC)
+
+    for y in range(h):
+        row_offset = y * w
+        for x in range(w):
+            pixel_idx = row_offset + x
+            for ch in range(c):
+                v = input.data[ch * plane_size + pixel_idx]
+                buf_set(target.data, target.stride_elems, 0, 0, c, x, y, ch, v)
+    return target
+
+
+# C# Apply(input, output = null)
+def layout_apply(input: "ImageBuffer", target_layout: "i32") -> "ImageBuffer":
+    if input.layout == target_layout:
+        return input.clone()
+    if input.layout == _LAYOUT_HWC and target_layout == _LAYOUT_CHW:
+        return layout_transpose_hwc_to_chw(input)
+    if input.layout == _LAYOUT_CHW and target_layout == _LAYOUT_HWC:
+        return layout_transpose_chw_to_hwc(input)
+    raise ValueError("Layout transformation is not supported.")
+
+def layout_to_chw(input: "ImageBuffer") -> "ImageBuffer":
+    return layout_apply(input, _LAYOUT_CHW)
+
+def layout_to_hwc(input: "ImageBuffer") -> "ImageBuffer":
+    return layout_apply(input, _LAYOUT_HWC)

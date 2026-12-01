@@ -1,0 +1,149 @@
+# Copyright (c) TokenVector Project. All rights reserved.
+# Licensed under the MIT License.
+#
+# TV-1001: TokenVector (`.tkv`) translation of the TokenVector.Vision
+# **Transforms/CropTransforms** module.
+# Source of truth (reference implementation, 1:1 sections):
+#   Transforms/CropTransforms
+#     CenterCropTransform -> center_crop_apply
+#       TargetWidth/TargetHeight -> parameters
+#       GetOutputInfo        -> center_crop_output_info
+#       Apply                -> center_crop_apply
+#     RandomCropTransform -> random_crop_apply
+#       _random.Next(0, n)  -> random_randint (reseeded from `seed` so a
+#                              seeded crop stays deterministic)
+#     PadTransform        -> pad_apply / pad_apply_sides / pad_transform_uniform
+#       PadLeft/Top/Right/Bottom/FillValue -> parameters
+#
+# Fidelity notes:
+#   - `IVisionTransform.Apply(input, output = null)` is split into an
+#     `_output_info` function plus an `_apply` function that always allocates
+#     its own target. TV-1001 has no optional parameters, and a class cannot
+#     cross a module boundary, so the C# `output ?? new ImageBuffer(outInfo)`
+#     branch is resolved by the caller. The pipeline always passed `output:
+#     null`, so the allocated form is the one the library actually used.
+#   - `Buffer.MemoryCopy` -> an explicit element copy. Values are identical;
+#     the C# path moved whole rows with a block memcpy.
+#   - Storage is `list[f64]` plus explicit shape scalars, matching the
+#     functional surface of the `tv` core (a record cannot cross a module
+#     boundary in TV-1001).
+#   - `Random.Shared` / `new Random(seed)`: TV-1001 exposes `seed(n)` (a
+#     statement form) and `randint(a, b)` rather than a Random object, so a
+#     seeded crop reseeds immediately before drawing, which reproduces
+#     `new Random(seed)`. `randint` is inclusive on both ends, matching
+#     `Random.Next(min, max + 1)`, so the offset range is drawn unchanged.
+
+from tv import image_info_make, image_buffer_create, image_buffer_info
+from tv import buf_crop, buf_fill, buf_row_base
+
+_PIX_FLOAT32_PLANAR = 12
+_PIX_FLOAT32_RGB = 11
+
+
+# --- CenterCropTransform --------------------------------------------------
+
+def center_crop_output_info(target_width: "i32", target_height: "i32",
+                            input_info: "ImageInfo") -> "ImageInfo":
+    return image_info_make(target_width, target_height, input_info.channels,
+                           input_info.format, 0, input_info.layout)
+
+def center_crop_apply(input: "ImageBuffer", target_width: "i32",
+                      target_height: "i32") -> "ImageBuffer":
+    if target_width <= 0:
+        raise ValueError("Target crop width must be positive.")
+    if target_height <= 0:
+        raise ValueError("Target crop height must be positive.")
+    if target_width > input.width:
+        raise ValueError("Target crop size cannot be larger than input dimensions.")
+    if target_height > input.height:
+        raise ValueError("Target crop size cannot be larger than input dimensions.")
+
+    start_x = (input.width - target_width) // 2
+    start_y = (input.height - target_height) // 2
+
+    target = image_buffer_create(target_width, target_height, input.channels,
+                                 input.format, input.layout)
+    for y in range(target_height):
+        src_base = buf_row_base(input.stride_elems, input.origin_x, input.origin_y,
+                                input.channels, start_y + y) + start_x * input.channels
+        dst_base = buf_row_base(target.stride_elems, 0, 0, target.channels, y)
+        for i in range(target_width * input.channels):
+            v = input.data[src_base + i]
+            target.data[dst_base + i] = v
+    return target
+
+
+# --- RandomCropTransform --------------------------------------------------
+
+def random_crop_output_info(target_width: "i32", target_height: "i32",
+                            input_info: "ImageInfo") -> "ImageInfo":
+    return image_info_make(target_width, target_height, input_info.channels,
+                           input_info.format, 0, input_info.layout)
+
+# `has_seed` carries the C# `int? seed = null` tri-state: 0 means "unseeded"
+# (use the ambient generator), 1 means "reseed from `seed` first".
+def random_crop_apply(input: "ImageBuffer", target_width: "i32", target_height: "i32",
+                      seed: "i32", has_seed: "i32") -> "ImageBuffer":
+    if target_width <= 0:
+        raise ValueError("Target crop width must be positive.")
+    if target_height <= 0:
+        raise ValueError("Target crop height must be positive.")
+    if target_width > input.width:
+        raise ValueError("Target crop size cannot be larger than input dimensions.")
+    if target_height > input.height:
+        raise ValueError("Target crop size cannot be larger than input dimensions.")
+
+    if has_seed == 1:
+        seed(seed)
+
+    max_offset_x = input.width - target_width
+    max_offset_y = input.height - target_height
+    start_x = 0
+    if max_offset_x > 0:
+        start_x = randint(0, max_offset_x)
+    start_y = 0
+    if max_offset_y > 0:
+        start_y = randint(0, max_offset_y)
+
+    target = image_buffer_create(target_width, target_height, input.channels,
+                                 input.format, input.layout)
+    for y in range(target_height):
+        src_base = buf_row_base(input.stride_elems, input.origin_x, input.origin_y,
+                                input.channels, start_y + y) + start_x * input.channels
+        dst_base = buf_row_base(target.stride_elems, 0, 0, target.channels, y)
+        for i in range(target_width * input.channels):
+            v = input.data[src_base + i]
+            target.data[dst_base + i] = v
+    return target
+
+
+# --- PadTransform ---------------------------------------------------------
+
+def pad_output_info(input_info: "ImageInfo", pad_left: "i32", pad_top: "i32",
+                    pad_right: "i32", pad_bottom: "i32") -> "ImageInfo":
+    return image_info_make(input_info.width + pad_left + pad_right,
+                           input_info.height + pad_top + pad_bottom,
+                           input_info.channels, input_info.format, 0, input_info.layout)
+
+def pad_apply(input: "ImageBuffer", pad: "i32", fill_value: "f64") -> "ImageBuffer":
+    return pad_apply_sides(input, pad, pad, pad, pad, fill_value)
+
+def pad_apply_sides(input: "ImageBuffer", pad_left: "i32", pad_top: "i32",
+                    pad_right: "i32", pad_bottom: "i32", fill_value: "f64") -> "ImageBuffer":
+    info = image_buffer_info(input)
+    out_info = pad_output_info(info, pad_left, pad_top, pad_right, pad_bottom)
+    target = image_buffer_create(out_info.width, out_info.height, out_info.channels,
+                                 out_info.format, out_info.layout)
+    # C# target.Clear() then, only when FillValue != 0, AsByteSpan().Fill(...).
+    if fill_value != 0.0:
+        buf_fill(target.data, fill_value)
+
+    for y in range(input.height):
+        src_base = buf_row_base(input.stride_elems, input.origin_x, input.origin_y,
+                                input.channels, y)
+        dst_base = buf_row_base(target.stride_elems, 0, 0, target.channels,
+                                pad_top + y) + pad_left * input.channels
+        for i in range(input.width * input.channels):
+            v = input.data[src_base + i]
+            target.data[dst_base + i] = v
+    return target

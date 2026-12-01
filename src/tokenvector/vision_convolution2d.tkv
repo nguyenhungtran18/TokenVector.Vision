@@ -1,0 +1,70 @@
+# Copyright (c) TokenVector Project. All rights reserved.
+# Licensed under the MIT License.
+#
+# TV-1001: TokenVector (`.tkv`) translation of the TokenVector.Vision
+# **Filters/Convolution2D** module.
+# Source of truth (reference implementation, 1:1 sections):
+#   Filters/Convolution2D (sealed class Convolution2D : IVisionFilter)
+#     ctor(float[,] kernel)            -> conv2d_flatten_kernel
+#     KernelWidth / KernelHeight        -> carried as explicit parameters
+#     Apply(input, output = null)       -> conv2d_apply
+#
+# Fidelity notes:
+#   - The class exists only to hold the kernel; TV-1001 passes the flattened
+#     kernel as a `list[f64]` plus its two dimensions, which is also the shape
+#     the C# constructor flattens the 2D array into.
+#   - The kernel operates on the byte-range source (`BytePointer`), so 8-bit
+#     values are carried in `list[f64]` in their native 0-255 range and the
+#     `(byte)Math.Clamp((int)(sum + 0.5f), 0, 255)` write-back is reproduced with
+#     the same rounding, not a truncation.
+#   - Border handling is `Math.Clamp` (replicate) on both axes, unchanged.
+#   - `IVisionFilter` has no TV-1001 equivalent; the structural contract lives
+#     in the `tv` core (IVISION_FILTER_MARKER / filter_apply).
+
+from tv import clamp_i32
+from tv import image_buffer_create, image_buffer_info, buf_get, buf_set
+
+
+# C# ctor: validate odd kernel dimensions and flatten row-major.
+# `kernel` is already row-major flattened as the C# constructor produces.
+def conv2d_flatten_kernel(kernel: "list[f64]", kernel_width: "i32",
+                          kernel_height: "i32") -> "list[f64]":
+    if kernel_width % 2 == 0 or kernel_height % 2 == 0:
+        raise ValueError("Kernel dimensions must be odd numbers.")
+    if len(kernel) != kernel_width * kernel_height:
+        raise ValueError("Kernel length must equal width * height.")
+    return kernel
+
+
+# C# Apply(input, output = null): always writes into a freshly allocated target
+# of the input's own geometry, matching `output ?? new ImageBuffer(input.Info)`.
+def conv2d_apply(input: "ImageBuffer", kernel: "list[f64]",
+                 kernel_width: "i32", kernel_height: "i32") -> "ImageBuffer":
+    width = input.width
+    height = input.height
+    channels = input.channels
+
+    rad_x = kernel_width // 2
+    rad_y = kernel_height // 2
+
+    target = image_buffer_create(width, height, channels, input.format, input.layout)
+
+    for y in range(height):
+        for x in range(width):
+            for c in range(channels):
+                acc = 0.0
+                for ky in range(-rad_y, rad_y + 1):
+                    py = clamp_i32(y + ky, 0, height - 1)
+                    k_row_offset = (ky + rad_y) * kernel_width
+                    for kx in range(-rad_x, rad_x + 1):
+                        px = clamp_i32(x + kx, 0, width - 1)
+                        weight = kernel[k_row_offset + (kx + rad_x)]
+                        v = buf_get(input.data, input.stride_elems, input.origin_x,
+                                    input.origin_y, channels, px, py, c)
+                        acc = acc + v * weight
+                # C# `(byte)Math.Clamp((int)(sum + 0.5f), 0, 255)`
+                rounded = acc + 0.5
+                out_val = clamp_i32(int(rounded), 0, 255)
+                buf_set(target.data, target.stride_elems, target.origin_x, target.origin_y,
+                        target.channels, x, y, c, float(out_val))
+    return target

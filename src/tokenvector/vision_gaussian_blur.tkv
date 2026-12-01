@@ -1,0 +1,103 @@
+# Copyright (c) TokenVector Project. All rights reserved.
+# Licensed under the MIT License.
+#
+# TV-1001: TokenVector (`.tkv`) translation of the TokenVector.Vision
+# **Filters/GaussianBlur** module.
+# Source of truth (reference implementation, 1:1 sections):
+#   Filters/GaussianBlur (sealed class GaussianBlur : IVisionFilter)
+#     ctor(sigma, kernelSize)   -> gaussian_kernel_1d
+#     Sigma / KernelSize        -> carried as explicit parameters
+#     Apply(input, output=null) -> gaussian_blur_apply
+#
+# Fidelity notes:
+#   - The separable two-pass structure (horizontal then vertical, O(K*H*W)
+#     instead of O(K^2*H*W)) is the point of the class and is kept exactly.
+#   - The intermediate is a Float32 HWC buffer, allocated here as a
+#     `list[f64]` of width*height*channels. The C# `using var tempBuffer`
+#     lifetime is a local.
+#   - AVX2 path -> sequential loop (TV-1001 fidelity convention). The scalar
+#     tail expression is the one the C# code also runs per element, so results
+#     are identical; the 8-wide vector body is not reproduced.
+#   - The 1D kernel construction is preserved step for step: the `3 * sigma`
+#     rule rounded up and forced odd, a floor of 3, the
+#     `exp(-(i*i) / (2*sigma*sigma))` weights, then normalisation to sum 1.
+
+from tv import clamp_i32, max_i32
+from tv import image_buffer_create_float32_hwc, buf_get, buf_set
+
+
+# C# ctor body: derive KernelSize from sigma, build and normalise the 1D kernel.
+# Returns the normalised kernel; `kernel_size` is derived exactly as in C#.
+def gaussian_kernel_1d(sigma: "f64", kernel_size: "i32") -> "list[f64]":
+    if sigma <= 0.0:
+        raise ValueError("Sigma must be positive.")
+
+    if kernel_size <= 0:
+        kernel_size = int(ceil(sigma * 3.0)) * 2 + 1
+    if kernel_size % 2 == 0:
+        kernel_size = kernel_size + 1
+    kernel_size = max_i32(3, kernel_size)
+
+    radius = kernel_size // 2
+    k = []
+    acc = 0.0
+    two_sigma_sq = 2.0 * sigma * sigma
+    for i in range(-radius, radius + 1):
+        w = exp(-(i * i) / two_sigma_sq)
+        k.append(w)
+        acc = acc + w
+
+    inv_sum = 1.0 / acc
+    for i in range(kernel_size):
+        k[i] = k[i] * inv_sum
+    return k
+
+
+# C# Apply(input, output = null)
+def gaussian_blur_apply(input: "ImageBuffer", kernel: "list[f64]",
+                        kernel_size: "i32") -> "ImageBuffer":
+    width = input.width
+    height = input.height
+    channels = input.channels
+    radius = kernel_size // 2
+
+    target = image_buffer_create(width, height, channels, input.format, input.layout)
+
+    # Pass 1 intermediate: Float32 HWC, matching the C# tempBuffer.
+    temp = image_buffer_create_float32_hwc(width, height, channels)
+
+    # Pass 1: horizontal 1D blur (byte source -> float temp)
+    for y in range(height):
+        for x in range(width):
+            for c in range(channels):
+                acc = 0.0
+                for k in range(-radius, radius + 1):
+                    px = clamp_i32(x + k, 0, width - 1)
+                    weight = kernel[k + radius]
+                    v = buf_get(input.data, input.stride_elems, input.origin_x,
+                                input.origin_y, channels, px, y, c)
+                    acc = acc + v * weight
+                buf_set(temp.data, temp.stride_elems, temp.origin_x, temp.origin_y,
+                        temp.channels, x, y, c, acc)
+
+    # Pass 2: vertical 1D blur (float temp -> byte target)
+    for y in range(height):
+        for x in range(width):
+            for c in range(channels):
+                acc = 0.0
+                for k in range(-radius, radius + 1):
+                    py = clamp_i32(y + k, 0, height - 1)
+                    weight = kernel[k + radius]
+                    v = buf_get(temp.data, temp.stride_elems, temp.origin_x,
+                                temp.origin_y, channels, x, py, c)
+                    acc = acc + v * weight
+                rounded = acc + 0.5
+                out_val = clamp_i32(int(rounded), 0, 255)
+                buf_set(target.data, target.stride_elems, target.origin_x, target.origin_y,
+                        target.channels, x, y, c, float(out_val))
+    return target
+
+
+def gaussian_blur(input: "ImageBuffer", sigma: "f64", kernel_size: "i32") -> "ImageBuffer":
+    k = gaussian_kernel_1d(sigma, kernel_size)
+    return gaussian_blur_apply(input, k, len(k))

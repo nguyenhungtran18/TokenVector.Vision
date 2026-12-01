@@ -1,0 +1,77 @@
+# -*- coding: utf-8 -*-
+# TokenVector.Vision -> .tkv port: core (Common + Batching) smoke test.
+# Compiled by tools\build_tokenvector.ps1 -Entry tests\tkv\smoke_core.tkv.
+# Exit code 0 = all checks passed.
+
+def check_i32(name: "str", got: "i32", want: "i32") -> "i32":
+    if got == want:
+        print("PASS " + name)
+        return 0
+    print("FAIL " + name + " got=" + str(got) + " want=" + str(want))
+    return 1
+
+
+def run() -> "i32":
+    fails = 0
+
+    info = image_info_rgb(8, 6)
+    fails = fails + check_i32("image_info_rgb.w", info.width, 8)
+    fails = fails + check_i32("image_info_rgb.h", info.height, 6)
+    fails = fails + check_i32("image_info_rgb.c", info.channels, 3)
+    fails = fails + check_i32("image_info_rgb.elements", info.total_elements(), 144)
+
+    gray = image_info_grayscale(4, 5)
+    fails = fails + check_i32("image_info_grayscale.c", gray.channels, 1)
+
+    chw = image_info_float32_chw(3, 4, 3)
+    fails = fails + check_i32("image_info_float32_chw.layout", chw.layout, MEMORY_LAYOUT_CHW)
+    fails = fails + check_i32("image_info_float32_chw.is_float", chw.is_floating_point, 1)
+
+    nchw = image_info_float32_nchw(2, 3, 4, 5)
+    fails = fails + check_i32("image_info_float32_nchw.elements", nchw.total_elements(), 120)
+
+    fails = fails + check_i32("pixel_format_rgb24", PIXEL_FORMAT_RGB24, 3)
+    fails = fails + check_i32("layout_hwc", MEMORY_LAYOUT_HWC, 0)
+    fails = fails + check_i32("interp_bilinear", INTERPOLATION_BILINEAR, 1)
+    fails = fails + check_i32("clamp_low", clamp_i32(-5, 0, 255), 0)
+    fails = fails + check_i32("clamp_high", clamp_i32(300, 0, 255), 255)
+    fails = fails + check_i32("max_i32", max_i32(3, 9), 9)
+    fails = fails + check_i32("min_i32", min_i32(3, 9), 3)
+
+    buf = image_buffer_create_rgb(4, 3)
+    fails = fails + check_i32("buffer.count", buf.element_count(), 36)
+    fails = fails + check_i32("buffer.stride", buf.stride_elems, 12)
+    buf_set(buf.data, buf.stride_elems, 0, 0, buf.channels, 1, 2, 0, 77.0)
+    v = buf_get(buf.data, buf.stride_elems, 0, 0, buf.channels, 1, 2, 0)
+    fails = fails + check_i32("buf_get_set", int(v), 77)
+
+    crop = image_buffer_slice(buf, 1, 1, 2, 2)
+    fails = fails + check_i32("slice.w", crop.width, 2)
+    fails = fails + check_i32("slice.h", crop.height, 2)
+
+    # BatchOps.StackNCHW over two planar CHW images.
+    d0 = []
+    d1 = []
+    for i in range(6):
+        d0.append(float(i))
+        d1.append(float(i + 10))
+    imgs_data = [d0, d1]
+    imgs_w = [2, 2]
+    imgs_h = [3, 3]
+    imgs_c = [1, 1]
+    imgs_layout = [MEMORY_LAYOUT_CHW, MEMORY_LAYOUT_CHW]
+    batch = stack_nchw(imgs_data, imgs_w, imgs_h, imgs_c, imgs_layout)
+    fails = fails + check_i32("stack_nchw.elements", batch.element_count(), 12)
+    fails = fails + check_i32("stack_nchw.layout", batch.layout, MEMORY_LAYOUT_NCHW)
+    fails = fails + check_i32("stack_nchw.b1", int(batch.data[6]), 10)
+
+    pool = vision_buffer_pool_create(4, 4, 3, PIXEL_FORMAT_RGB24, MEMORY_LAYOUT_HWC, 2, 4)
+    slot = vision_buffer_pool_rent(pool)
+    fails = fails + check_i32("pool.rent", slot, 1)
+    rc = vision_buffer_pool_return(pool, slot)
+    fails = fails + check_i32("pool.return", rc, 0)
+    rc = vision_buffer_pool_dispose(pool)
+    fails = fails + check_i32("pool.dispose", rc, 0)
+
+    print("smoke_core fails=" + str(fails))
+    return fails

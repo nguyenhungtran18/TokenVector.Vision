@@ -1,0 +1,21 @@
+﻿{
+    "input":  "C:\\Users\\Admin\\AppData\\Local\\Temp\\tv_cli.bmp",
+    "backend":  "tkv-bmp",
+    "source_format":  "bmp",
+    "width":  16,
+    "height":  12,
+    "channels":  3,
+    "format":  "RGB24",
+    "layout":  "HWC",
+    "stride":  48,
+    "dtype":  "uint8",
+    "channel":  "all",
+    "resized":  false,
+    "boxes":  0,
+    "compare":  null,
+    "compare_mismatch":  false,
+    "max_abs_diff":  null,
+    "mean_abs_diff":  null,
+    "output":  "D:\\TokenVector.Vision\\dist\\preview\\preview.html",
+    "preview":  "D:\\TokenVector.Vision\\dist\\preview\\preview.png"
+}

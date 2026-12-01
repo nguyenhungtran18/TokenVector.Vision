@@ -1,0 +1,263 @@
+# Copyright (c) TokenVector Project. All rights reserved.
+# Licensed under the MIT License.
+#
+# TV-1001: TokenVector (`.tkv`) translation of the TokenVector.Vision
+# **Detection/LetterboxTransform** module (LetterboxMetadata + LetterboxTransform).
+# Source of truth (reference implementation, 1:1 sections):
+#   Detection/LetterboxTransform.cs
+#     LetterboxMetadata ctor (9 fields)          -> class LetterboxMetadata /
+#                                                   letterbox_metadata_make
+#     LetterboxMetadata.InverseTransform(in box) -> letterbox_inverse_transform
+#     LetterboxTransform.Apply(...)              -> letterbox_apply /
+#                                                   letterbox_apply_to /
+#                                                   letterbox_apply_result
+#     Scale / Round / PadX / PadY math            -> letterbox_metadata_compute
+#     X/Y weight tables + bilinear inner loop      -> letterbox_apply_to
+#
+# Fidelity notes:
+#   - C# `out LetterboxMetadata metadata` has no TV-1001 equivalent. The metadata
+#     is instead returned by `letterbox_metadata_compute` (same math, same field
+#     order) and, together with the destination, bundled in `LetterboxResult`.
+#   - C# `ImageBuffer? destination = null` becomes explicit: `letterbox_apply`
+#     allocates a fresh RGB24 buffer, `letterbox_apply_to` takes the caller's
+#     destination (the `destination ?? ...` branch is spelled out).
+#   - `list[BoundingBox]` is not expressible; boxes are parallel coordinate
+#     lists with an explicit index, exactly like vision_box_transforms.tkv and
+#     vision_detection.tkv. The BoundingBox ctor's per-axis min/max normalisation
+#     is preserved at the end of `letterbox_inverse_transform`.
+#   - `MathF.Round` is banker's rounding; TV-1001 `round(v, 0)` has the same
+#     midpoint rule and is wrapped by `_lb_round_i32`.
+#   - `stackalloc` X tables become `list[i32]` / `list[f64]` built per call. The
+#     C# row-parallel `Parallel.For` becomes a sequential row loop; the arithmetic
+#     order inside each pixel (w00*p00 + w01*p01 + w10*p10 + w11*p11 + 0.5f,
+#     then clamp to [0,255]) is unchanged.
+#   - `byte*` channel offsets (`sx*3 + c`) are expressed through `buf_get` /
+#     `buf_set` with `x = sx` and `c = channel`, which address the same element.
+#   - Every i32 scalar is widened with `float()` before f64 arithmetic: tkvc
+#     v1.0.0 miscompiles a mixed i32/f64 binary expression.
+
+from tv import PIXEL_FORMAT_RGB24, PIXEL_FORMAT_BGR24, MEMORY_LAYOUT_HWC
+from tv import image_buffer_create, image_buffer_create_rgb
+from tv import buf_get, buf_set, clamp_i32, clamp_f64
+
+_LB_FMT_RGB = 3
+_LB_FMT_BGR = 4
+_LB_CHANNELS = 3
+
+
+# -------------------------------------------------------------------------
+# LetterboxMetadata (readonly record struct)
+# -------------------------------------------------------------------------
+
+class LetterboxMetadata:
+    original_width: "i32"
+    original_height: "i32"
+    target_width: "i32"
+    target_height: "i32"
+    scale: "f64"
+    pad_x: "i32"
+    pad_y: "i32"
+    resized_width: "i32"
+    resized_height: "i32"
+
+    def __init__(self, original_width: "i32", original_height: "i32",
+                 target_width: "i32", target_height: "i32", scale: "f64",
+                 pad_x: "i32", pad_y: "i32", resized_width: "i32",
+                 resized_height: "i32"):
+        self.original_width = original_width
+        self.original_height = original_height
+        self.target_width = target_width
+        self.target_height = target_height
+        self.scale = scale
+        self.pad_x = pad_x
+        self.pad_y = pad_y
+        self.resized_width = resized_width
+        self.resized_height = resized_height
+
+
+def letterbox_metadata_make(orig_w: "i32", orig_h: "i32", target_w: "i32",
+                            target_h: "i32", scale: "f64", pad_x: "i32",
+                            pad_y: "i32", resized_w: "i32",
+                            resized_h: "i32") -> "LetterboxMetadata":
+    return LetterboxMetadata(orig_w, orig_h, target_w, target_h, scale,
+                             pad_x, pad_y, resized_w, resized_h)
+
+
+# MathF.Round -> TV-1001 round(v, 0) (same banker's midpoint rule).
+def _lb_round_i32(v: "f64") -> "i32":
+    r = round(v, 0)
+    return int(r)
+
+
+# C# Apply's scale/resize/pad preamble, factored out so callers can obtain the
+# `out LetterboxMetadata` value without running the pixel kernel.
+def letterbox_metadata_compute(src_w: "i32", src_h: "i32", target_w: "i32",
+                               target_h: "i32") -> "LetterboxMetadata":
+    fw = float(src_w)
+    fh = float(src_h)
+    scale = min(float(target_w) / fw, float(target_h) / fh)
+    resized_w = _lb_round_i32(fw * scale)
+    resized_h = _lb_round_i32(fh * scale)
+    pad_x = (target_w - resized_w) // 2
+    pad_y = (target_h - resized_h) // 2
+    return LetterboxMetadata(src_w, src_h, target_w, target_h, scale,
+                             pad_x, pad_y, resized_w, resized_h)
+
+
+# C# LetterboxMetadata.InverseTransform(in BoundingBox box).
+# Appends the mapped box to the parallel output lists and returns its index.
+def letterbox_inverse_transform(meta: "LetterboxMetadata",
+                                x1: "list[f64]", y1: "list[f64]",
+                                x2: "list[f64]", y2: "list[f64]",
+                                scores: "list[f64]", class_ids: "list[i32]",
+                                i: "i32", out_x1: "list[f64]",
+                                out_y1: "list[f64]", out_x2: "list[f64]",
+                                out_y2: "list[f64]", out_scores: "list[f64]",
+                                out_class_ids: "list[i32]") -> "i32":
+    inv_scale = 1.0 / meta.scale
+    px = float(meta.pad_x)
+    py = float(meta.pad_y)
+    max_x = float(meta.original_width)
+    max_y = float(meta.original_height)
+
+    nx1 = (x1[i] - px) * inv_scale
+    ny1 = (y1[i] - py) * inv_scale
+    nx2 = (x2[i] - px) * inv_scale
+    ny2 = (y2[i] - py) * inv_scale
+
+    nx1 = clamp_f64(nx1, 0.0, max_x)
+    ny1 = clamp_f64(ny1, 0.0, max_y)
+    nx2 = clamp_f64(nx2, 0.0, max_x)
+    ny2 = clamp_f64(ny2, 0.0, max_y)
+
+    # C# `new BoundingBox(...)` normalises each axis with Min/Max.
+    ax1 = nx1
+    if nx2 < ax1:
+        ax1 = nx2
+    ay1 = ny1
+    if ny2 < ay1:
+        ay1 = ny2
+    ax2 = nx2
+    if nx1 > ax2:
+        ax2 = nx1
+    ay2 = ny2
+    if ny1 > ay2:
+        ay2 = ny1
+
+    out_x1.append(ax1)
+    out_y1.append(ay1)
+    out_x2.append(ax2)
+    out_y2.append(ay2)
+    out_scores.append(scores[i])
+    out_class_ids.append(class_ids[i])
+    return len(out_x1) - 1
+
+
+# Result record bundling the two C# outputs of Apply.
+class LetterboxResult:
+    buffer: "ImageBuffer"
+    meta: "LetterboxMetadata"
+
+    def __init__(self, buffer: "ImageBuffer", meta: "LetterboxMetadata"):
+        self.buffer = buffer
+        self.meta = meta
+
+
+# -------------------------------------------------------------------------
+# LetterboxTransform (static class)
+# -------------------------------------------------------------------------
+
+# C# LetterboxTransform.Apply with an explicit caller-supplied destination.
+def letterbox_apply_to(src: "ImageBuffer", target_width: "i32",
+                       target_height: "i32", pad_value: "i32",
+                       destination: "ImageBuffer") -> "ImageBuffer":
+    if src.format != _LB_FMT_RGB and src.format != _LB_FMT_BGR:
+        raise ValueError("LetterboxTransform only supports 3-channel RGB/BGR images, got " + str(src.format))
+
+    src_w = src.width
+    src_h = src.height
+    meta = letterbox_metadata_compute(src_w, src_h, target_width, target_height)
+
+    # 1. Fill the whole destination with the pad colour (memset equivalent).
+    pad = float(pad_value)
+    for i in range(len(destination.data)):
+        destination.data[i] = pad
+
+    resized_w = meta.resized_width
+    resized_h = meta.resized_height
+    if resized_w <= 0 or resized_h <= 0:
+        raise ValueError("Computed letterbox resize dimensions must be positive.")
+
+    inv_scale_x = float(src_w) / float(resized_w)
+    inv_scale_y = float(src_h) / float(resized_h)
+
+    # 2. Precompute the X coordinate / weight tables (C# stackalloc tables).
+    x0_table = []
+    x1_table = []
+    ax_table = []
+    ax0_table = []
+    for rx in range(resized_w):
+        src_xf = (float(rx) + 0.5) * inv_scale_x - 0.5
+        fl = int(floor(src_xf))
+        sx0 = clamp_i32(fl, 0, src_w - 1)
+        sx1 = clamp_i32(sx0 + 1, 0, src_w - 1)
+        ax = src_xf - float(fl)
+        x0_table.append(sx0)
+        x1_table.append(sx1)
+        ax_table.append(ax)
+        ax0_table.append(1.0 - ax)
+
+    # 3. One bilinear row at a time (the C# Parallel.For body).
+    for ry in range(resized_h):
+        dy = meta.pad_y + ry
+        src_yf = (float(ry) + 0.5) * inv_scale_y - 0.5
+        sy_fl = int(floor(src_yf))
+        sy0 = clamp_i32(sy_fl, 0, src_h - 1)
+        sy1 = clamp_i32(sy0 + 1, 0, src_h - 1)
+        ay = src_yf - float(sy_fl)
+        ay0 = 1.0 - ay
+
+        for rx in range(resized_w):
+            off00 = x0_table[rx]
+            off10 = x1_table[rx]
+            ax0 = ax0_table[rx]
+            ax1 = ax_table[rx]
+
+            w00 = ay0 * ax0
+            w01 = ay0 * ax1
+            w10 = ay * ax0
+            w11 = ay * ax1
+
+            dst_x = meta.pad_x + rx
+            for c in range(_LB_CHANNELS):
+                p00 = buf_get(src.data, src.stride_elems, src.origin_x,
+                              src.origin_y, _LB_CHANNELS, off00, sy0, c)
+                p01 = buf_get(src.data, src.stride_elems, src.origin_x,
+                              src.origin_y, _LB_CHANNELS, off10, sy0, c)
+                p10 = buf_get(src.data, src.stride_elems, src.origin_x,
+                              src.origin_y, _LB_CHANNELS, off00, sy1, c)
+                p11 = buf_get(src.data, src.stride_elems, src.origin_x,
+                              src.origin_y, _LB_CHANNELS, off10, sy1, c)
+                val = w00 * p00 + w01 * p01 + w10 * p10 + w11 * p11 + 0.5
+                out_val = clamp_i32(int(val), 0, 255)
+                buf_set(destination.data, destination.stride_elems,
+                        destination.origin_x, destination.origin_y,
+                        _LB_CHANNELS, dst_x, dy, c, float(out_val))
+    return destination
+
+
+# C# LetterboxTransform.Apply: allocate the destination (`destination ?? ...`).
+def letterbox_apply(src: "ImageBuffer", target_width: "i32",
+                    target_height: "i32", pad_value: "i32") -> "ImageBuffer":
+    dst = image_buffer_create_rgb(target_width, target_height)
+    return letterbox_apply_to(src, target_width, target_height, pad_value, dst)
+
+
+# Both C# outputs at once, for callers that need the inverse mapping metadata.
+def letterbox_apply_result(src: "ImageBuffer", target_width: "i32",
+                           target_height: "i32", pad_value: "i32") -> "LetterboxResult":
+    meta = letterbox_metadata_compute(src.width, src.height,
+                                      target_width, target_height)
+    dst = image_buffer_create_rgb(target_width, target_height)
+    letterbox_apply_to(src, target_width, target_height, pad_value, dst)
+    return LetterboxResult(dst, meta)

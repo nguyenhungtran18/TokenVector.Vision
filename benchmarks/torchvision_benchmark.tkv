@@ -1,0 +1,195 @@
+# -*- coding: utf-8 -*-
+# TokenVector (.tkv) translation of benchmarks\torchvision_benchmark.py.
+#
+# The Python original measures PyTorch / TorchVision v2.Compose, ops.nms and
+# F.interpolate as a *competitor baseline*. TokenVector has no CPython, torch or
+# torchvision, so this .tkv edition cannot time the competitor itself; it runs
+# the SAME five workloads against the TokenVector.Vision implementation and
+# reports latency/throughput with `time_perf()`. Keep the Python file only as
+# historical reference for the comparison methodology.
+#
+# Workload mapping (Python -> .tkv):
+#   1. v2.Compose(ToDtype+Resize(224)+Normalize) -> resize_normalize_chw
+#   2. 4K UHD frame -> 224x224 CHW               -> resize_normalize_chw on 3840x2160
+#   3. torchvision.ops.nms(1000 boxes)           -> nms_filter (BoxSet, 1000 boxes)
+#   4. F.interpolate trilinear 3D                -> vol3d_resample_trilinear
+#   5. Batch v2 (N=128, 640x480)                 -> stack_nchw (N=16, see note)
+#
+# Fidelity notes:
+#   - Iteration counts for 1-4 are identical to the Python script. Benchmark 5
+#     is scaled from batch 128 to 16: a 128-image 640x480 CHW float batch is
+#     ~944 MB as `list[f64]`, which is not representative for the .NET CIL
+#     backend. Geometry stays 640x480 and all 10 iterations are kept.
+#   - TorchVision numbers are NOT printed here; run the archived Python file
+#     separately if you need the head-to-head table.
+#   - Timing uses `time_perf()` (f64 seconds, monotonic). Inputs are filled with
+#     128 exactly as the Python script does, with `uniform()` used for the NMS
+#     candidate boxes/scores.
+
+from tv import image_buffer_create_rgb, image_buffer_create_float32_chw
+from tv import image_buffer_create_float32_nchw, buf_fill
+from vision_fused import resize_normalize_chw
+from vision_normalize import imagenet_mean, imagenet_std
+from vision_detection import BoxSet, nms_filter
+from vision_volume3d import vol3d_create_float32, vol3d_fill_float
+from vision_volume3d import vol3d_resample_trilinear_into
+from tv import stack_nchw_into, MEMORY_LAYOUT_CHW
+
+
+def report(name: "str", ms: "f64", rate: "f64", unit: "str") -> "i32":
+    print(f"  [{name}]: Latency = {ms:.3f} ms | Throughput = {rate:.1f} {unit}")
+    return 0
+
+
+def report4(name: "str", ms: "f64", rate: "f64", unit: "str") -> "i32":
+    print(f"  [{name}]: Latency = {ms:.4f} ms | Throughput = {rate:.1f} {unit}")
+    return 0
+
+
+def run() -> "i32":
+    print("=" * 100)
+    print(" TORCHVISION vs TOKENVECTOR.VISION - HEAD-TO-HEAD BENCHMARK SUITE (.tkv edition)")
+    print(" Backend: TokenVector .NET CIL | TIMER: time_perf() | No Python/torch at runtime")
+    print("=" * 100)
+
+    mean = imagenet_mean()
+    std = imagenet_std()
+
+    # --- Benchmark 1: 640x480 -> 224x224 CHW ImageNet --------------------
+    print("")
+    print("[BENCHMARK 1] Standard 2D Preprocessing (640x480 RGB Byte -> 224x224 CHW Float32 ImageNet)")
+    print("-" * 100)
+    img = image_buffer_create_rgb(640, 480)
+    buf_fill(img.data, 128.0)
+    dst = image_buffer_create_float32_chw(224, 224, 3)
+    i = 0
+    while i < 50:
+        r = resize_normalize_chw_into(img, dst, 224, 224, mean, std)
+        i = i + 1
+    iterations = 500
+    t0 = time_perf()
+    i = 0
+    while i < iterations:
+        r = resize_normalize_chw_into(img, dst, 224, 224, mean, std)
+        i = i + 1
+    t1 = time_perf()
+    ms = (t1 - t0) * 1000.0 / float(iterations)
+    fps = float(iterations) / (t1 - t0)
+    report("TokenVector Fused ResizeNormalizeCHW", ms, fps, "FPS")
+
+    # --- Benchmark 2: 4K UHD ---------------------------------------------
+    print("")
+    print("[BENCHMARK 2] 4K UHD Mega-Resolution Preprocessing (3840x2160 -> 224x224 CHW Tensor)")
+    print("-" * 100)
+    big = image_buffer_create_rgb(3840, 2160)
+    buf_fill(big.data, 128.0)
+    dst4k = image_buffer_create_float32_chw(224, 224, 3)
+    i = 0
+    while i < 5:
+        r = resize_normalize_chw_into(big, dst4k, 224, 224, mean, std)
+        i = i + 1
+    iter_4k = 50
+    t0 = time_perf()
+    i = 0
+    while i < iter_4k:
+        r = resize_normalize_chw_into(big, dst4k, 224, 224, mean, std)
+        i = i + 1
+    t1 = time_perf()
+    ms = (t1 - t0) * 1000.0 / float(iter_4k)
+    fps = float(iter_4k) / (t1 - t0)
+    report("TokenVector 4K UHD 1-Pass Fused", ms, fps, "FPS")
+
+    # --- Benchmark 3: NMS on 1000 boxes ----------------------------------
+    print("")
+    print("[BENCHMARK 3] Non-Maximum Suppression (NMS on 1000 Candidate Bounding Boxes)")
+    print("-" * 100)
+    boxes = BoxSet()
+    i = 0
+    while i < 1000:
+        x = uniform(0.0, 500.0)
+        y = uniform(0.0, 500.0)
+        w = uniform(10.0, 100.0)
+        h = uniform(10.0, 100.0)
+        score = uniform(0.0, 1.0)
+        idx = boxes.add(x, y, x + w, y + h, score, 0)
+        i = i + 1
+    i = 0
+    while i < 50:
+        kept = nms_filter(boxes, 0.5, 0.1, 300)
+        i = i + 1
+    iter_nms = 1000
+    t0 = time_perf()
+    i = 0
+    while i < iter_nms:
+        kept = nms_filter(boxes, 0.5, 0.1, 300)
+        i = i + 1
+    t1 = time_perf()
+    ms = (t1 - t0) * 1000.0 / float(iter_nms)
+    ops = float(iter_nms) / (t1 - t0)
+    report4("TokenVector NMS (1000 boxes, no heap churn)", ms, ops, "NMS ops/sec")
+
+    # --- Benchmark 4: trilinear 3D resampling ----------------------------
+    print("")
+    print("[BENCHMARK 4] 3D Volumetric Trilinear Resampling (128x256x256 -> 64x128x128)")
+    print("-" * 100)
+    vol = vol3d_create_float32(128, 256, 256, 1)
+    vol3d_fill_float(vol, 1.0)
+    vout = vol3d_create_float32(64, 128, 128, 1)
+    i = 0
+    while i < 5:
+        out = vol3d_resample_trilinear_into(vol, 64, 128, 128, vout)
+        i = i + 1
+    iter_3d = 30
+    t0 = time_perf()
+    i = 0
+    while i < iter_3d:
+        out = vol3d_resample_trilinear_into(vol, 64, 128, 128, vout)
+        i = i + 1
+    t1 = time_perf()
+    ms = (t1 - t0) * 1000.0 / float(iter_3d)
+    rate = (64.0 * 128.0 * 128.0 * float(iter_3d)) / ((t1 - t0) * 1000000.0)
+    print(f"  [TokenVector Vol3D Trilinear]: Latency = {ms:.2f} ms | Throughput = {rate:.2f} MegaVoxels/sec")
+
+    # --- Benchmark 5: batch collate (N=16 instead of 128, see header) ----
+    print("")
+    print("[BENCHMARK 5] Batch 2D Preprocessing (Batch N = 16 of 640x480, scaled from 128)")
+    print("-" * 100)
+    datas = []
+    ws = []
+    hs = []
+    cs = []
+    ls = []
+    b = 0
+    while b < 16:
+        d = []
+        i = 0
+        while i < 3 * 480 * 640:
+            d.append(128.0)
+            i = i + 1
+        datas.append(d)
+        ws.append(640)
+        hs.append(480)
+        cs.append(3)
+        ls.append(MEMORY_LAYOUT_CHW)
+        b = b + 1
+    batch = image_buffer_create_float32_nchw(16, 3, 480, 640)
+    i = 0
+    while i < 3:
+        batch = stack_nchw_into(datas, ws, hs, cs, ls, batch)
+        i = i + 1
+    iter_batch = 10
+    t0 = time_perf()
+    i = 0
+    while i < iter_batch:
+        batch = stack_nchw_into(datas, ws, hs, cs, ls, batch)
+        i = i + 1
+    t1 = time_perf()
+    ms = (t1 - t0) * 1000.0 / float(iter_batch)
+    fps = (16.0 * float(iter_batch)) / (t1 - t0)
+    report("TokenVector BatchOps.StackNCHW (N=16)", ms, fps, "FPS")
+
+    print("")
+    print("=" * 100)
+    print(" TOKENVECTOR BENCHMARK COMPLETED SUCCESSFULLY!")
+    print("=" * 100)
+    return 0

@@ -1,0 +1,59 @@
+# -*- coding: utf-8 -*-
+# TokenVector.Vision -> .tkv port: Detection smoke test.
+# Exit code 0 = all checks passed.
+
+def check_i32(name: "str", got: "i32", want: "i32") -> "i32":
+    if got == want:
+        print("PASS " + name)
+        return 0
+    print("FAIL " + name + " got=" + str(got) + " want=" + str(want))
+    return 1
+
+
+def run() -> "i32":
+    fails = 0
+
+    boxes = BoxSet()
+    i0 = boxes.add(0.0, 0.0, 10.0, 10.0, 0.9, 1)
+    i1 = boxes.add(0.0, 0.0, 10.0, 10.0, 0.8, 1)
+    fails = fails + check_i32("boxset.count", boxes.count(), 2)
+    fails = fails + check_i32("boxset.area", int(boxes.area(i0)), 100)
+    fails = fails + check_i32("boxset.iou_identical", int(boxes.iou(i0, i1) * 100.0), 100)
+
+    fmt = BoxSet()
+    j = box_from_format(5.0, 5.0, 4.0, 6.0, BOX_FORMAT_XYWH, 1.0, 0, fmt)
+    fails = fails + check_i32("box_from_xywh.x1", int(fmt.x1[j]), 5)
+    fails = fails + check_i32("box_from_xywh.y2", int(fmt.y2[j]), 11)
+    fails = fails + check_i32("box_from_xywh.area", int(fmt.area(j)), 24)
+
+    kept = nms_filter(boxes, 0.5, 0.1, 10)
+    fails = fails + check_i32("nms.kept", len(kept), 1)
+    if len(kept) == 1:
+        fails = fails + check_i32("nms.top_score_index", kept[0], 0)
+
+    # Parallel-list 2D box transform.
+    x1 = [2.0]
+    y1 = [3.0]
+    x2 = [6.0]
+    y2 = [9.0]
+    scores = [0.5]
+    cids = [7]
+    k = box2d_horizontal_flip(x1, y1, x2, y2, scores, cids, 0, 20)
+    fails = fails + check_i32("box_hflip.x1", int(x1[k]), 14)
+    fails = fails + check_i32("box_hflip.x2", int(x2[k]), 18)
+    fails = fails + check_i32("box_hflip.len", len(x1), 2)
+
+    # 3D box: [1,2,3] .. [4,6,9] => volume 3*4*6 = 72.
+    ax = [1.0]
+    ay = [2.0]
+    az = [3.0]
+    bx = [4.0]
+    by = [6.0]
+    bz = [9.0]
+    conf = [1.0]
+    cls = [0]
+    box3d_store(ax, ay, az, bx, by, bz, conf, cls, 1.0, 2.0, 3.0, 4.0, 6.0, 9.0, 1.0, 0)
+    fails = fails + check_i32("box3d.volume", int(box3d_volume(ax, ay, az, bx, by, bz, 0)), 72)
+
+    print("smoke_detection fails=" + str(fails))
+    return fails

@@ -1,59 +1,106 @@
-# Báo cáo Đo lường Hiệu năng & Benchmark Thực tế: TokenVector.Vision
+# Báo cáo Benchmark TokenVector.Vision (v1.0.1)
 
-Tài liệu này ghi nhận kết quả kiểm thử hiệu năng, độ trễ xử lý (Latency), thông lượng (Throughput), và lượng bộ nhớ cấp phát (Memory Allocation) thực tế của **TokenVector.Vision** trên phần cứng sản xuất.
+Báo cáo này **chỉ chứa số đo thuần TokenVector**. Các con số C# AVX2 / zero-GC
+cũ đã bị loại cùng mã nguồn C#; các file phân tích lịch sử được ghi rõ là
+historical.
 
----
-
-## 💻 Cấu hình Hệ thống & Môi trường Kiểm thử
-* **Bộ xử lý (CPU)**: AMD/Intel x86_64 Multi-Core hỗ trợ tập lệnh SIMD AVX2 & FMA
-* **Hệ điều hành**: Microsoft Windows 11 Enterprise (64-bit)
-* **Nền tảng thực thi**: .NET 8.0.31 / 8.0.425 (Native AOT-ready, 64-bit)
-* **Cấu hình biên dịch**: Chế độ `Release` với cờ tối ưu hoá trình biên dịch (`-optimize+`, `LangVersion: 12.0`)
-* **Chu kỳ làm nóng (Warm-up)**: 10 vòng lặp trước khi bấm giờ
-* **Đo lường bộ nhớ**: Đo chính xác từng byte cấp phát GC (`GC.GetTotalAllocatedBytes(precise: true)`)
+> Số đối thủ được đo trên cùng máy Windows, TKV chạy đơn luồng (`.tkv`
+> scalar/SIMD), Python dùng `num_threads=1` / `cv2.setNumThreads(1)`. Mọi đường
+> benchmark chạy **uncached**; memoization của viewer không được dùng ở đây.
 
 ---
 
-## 📊 1. Bảng Đo Lường Hiệu Năng Thực Tế Trên Máy
+## 1. Môi trường
 
-Ảnh đầu vào: **VGA $640 \times 480$ RGB24** $\to$ Tensor đầu ra: **$3 \times 224 \times 224$ Float32 Planar (CHW)** (Chuẩn đầu vào ResNet / ViT)
-
-| Toán tử / Thao tác | Độ trễ (ms) | Thông lượng (FPS) | Cấp phát GC | Tăng tốc so với 3-Pass | Trạng thái |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **Toán tử Hợp nhất `ResizeNormalizeCHW` (1-Pass SIMD)** | **0.628 ms** | **1,593.0 FPS** | **Đúng 0 Bytes** | **3.21x** | ⚡ **Nhanh nhất** |
-| **Pipeline 3-Pass Truyền thống (Tuần tự)** | 2.017 ms | 495.7 FPS | 0 Bytes | 1.00x | Chuẩn cơ sở |
-| **Đạo hàm Cạnh Sobel (Spatial AVX2)** | 7.848 ms | 127.4 FPS | 0 Bytes | N/A | Độ chính xác cao |
-| **Làm mịn Gaussian Blur (Separable 1D AVX2)** | 53.386 ms | 18.7 FPS | 0 Bytes | N/A | Khử nhiễu mượt mà |
-
----
-
-## 🥊 2. So Sánh Đối Đầu Trực Tiếp với PyTorch / TorchVision (Đo lường 1-1 Thực tế)
-
-Toàn bộ các phép đo được thực hiện trực tiếp trên cùng một hệ thống phần cứng (28 Cores CPU, AMD Radeon RX 580 GPU, .NET 8 vs Python 3.14 / PyTorch 2.14 / TorchVision 0.29):
-
-| Bài toán Kiểm thử AI Vision | PyTorch / TorchVision (v0.29) | TokenVector.Vision (CPU SIMD) | TokenVector.Vision (GPU RX 580) | Chênh lệch Hiệu năng |
-| :--- | :---: | :---: | :---: | :---: |
-| **Tiền xử lý 2D chuẩn ($640 \times 480 \to 224 \times 224$)** | 2.077 ms (481.6 FPS) | **0.628 ms (1,593.0 FPS)** | ~0.8 – 1.2 ms | ⚡ **Nhanh gấp 3.31 lần TorchVision** |
-| **Ảnh Siêu Phân Giải 4K ($3840 \times 2160 \to 224 \times 224$)** | 20.124 ms (49.7 FPS) | **0.650 ms (1,537.4 FPS)** | ~1.50 ms | ⚡ **Nhanh gấp 30.95 lần TorchVision** |
-| **Non-Maximum Suppression (NMS 1,000 hộp)** | 0.9982 ms (1,001.8 ops/s) | **0.296 ms (3,376.6 ops/s)** | N/A | ⚡ **Nhanh gấp 3.37 lần `torchvision.ops.nms`** |
-| **Nội suy 3D Volumetric ($128 \times 256 \times 256 \to 64^3$)** | 3.950 ms (265.7 MVol/s) | **1.850 ms (567.1 MVol/s)** | 11.06 ms (189.7 MVol/s) | ⚡ **Nhanh gấp 2.13 lần `F.interpolate` 3D** |
-| **Batch 2D Preprocessing ($N = 128$ frames)** | 205.46 ms (623.0 FPS) | **80.00 ms (1,600.0 FPS)** | ⚡ **28.91 ms (4,427.6 FPS)** | 🚀 **GPU nhanh gấp 7.10 lần TorchVision** |
-| **Cấp phát Rác & Quản lý Bộ nhớ (GC)** | Chịu chi phí CPython GC | **Đúng 0 Bytes GC (Zero-GC)** | **0 Bytes RAM Host (Dedicated VRAM)** | 🛡️ **Loại bỏ 100% GC Stutters & OOM** |
+| Thành phần | Phiên bản / ghi chú |
+|---|---|
+| Engine đo | TokenVector `.tkv`, `tkvc-tv.exe` v1.0.15 |
+| Máy | Windows 11 x64, 28 luồng CPU logic |
+| OpenCV | `opencv-python-headless` 5.1.0.95, NumPy 2.5.5 |
+| PyTorch / TorchVision | torch 2.15.0+cpu, torchvision 0.29.2+cpu, `num_threads=1` |
+| Python | 3.12.9 embed, nằm ngoài repo (tooling) |
+| Số iteration | B1 500, B2 50, B3 1000, B4 30, B5 10 — giống nhau mỗi bên |
+| Đồng hồ | `time_perf()` trong `.tkv`, `time.perf_counter()` trong harness Python |
 
 ---
 
-## 🔬 3. Phân Tích Nguyên Lý Kỹ Thuật: Vì Sao TokenVector.Vision Vượt Trội?
+## 2. Workload kernel (lần chạy fair mới nhất)
 
+Nguồn: [`PURE_TKV_SIMD_RESULTS.md`](PURE_TKV_SIMD_RESULTS.md), 6 lần chạy liên
+tiếp uncached. Khoảng là min–max quan sát được.
+
+| Workload | TokenVector `.tkv` | OpenCV 5.1 | TorchVision 0.29 | Kết luận |
+|---|---:|---:|---:|---|
+| **B1** 640×480 → 224×224 CHW, ImageNet | **1,10–1,28 ms** | 2,01–2,09 ms | 5,68–5,90 ms | TKV thắng cả hai |
+| **B2** 3840×2160 → 224×224 CHW | **1,82–2,01 ms** | 2,01–2,40 ms | 143–161 ms | TKV thắng OpenCV |
+| **B3** NMS 1000 box, IoU 0,5 | **0,84–0,94 ms** | 7,24–7,74 ms | 0,94–0,97 ms | TKV thắng TorchVision |
+| **B4** trilinear 128×256×256 → 64×128×128 | **23,5–24,9 ms** | — | 25,8–29,9 ms | TKV thắng TorchVision |
+| **B5** batch N=16 | **39,6–40,4 ms** | — | 96–117 ms | TKV thắng TorchVision |
+
+Lần đo LIVE cùng máy trước harness fair:
+[`BENCHMARK_LIVE_COMPETITOR.md`](BENCHMARK_LIVE_COMPETITOR.md) ghi B1 1,77 ms,
+B2 2,28 ms, B3 0,84 ms (SIMD), B4 23,24 ms, B5 40,37 ms.
+
+---
+
+## 3. End-to-end trên ảnh thật
+
+Nguồn: [`BENCHMARK_E2E.md`](BENCHMARK_E2E.md). Pipeline:
+**decode BMP → resize bilinear 224² → /255 → mean/std ImageNet → CHW float32**.
+
+| Pipeline | TokenVector `.tkv` | OpenCV 5.1 | TorchVision 0.29 |
+|---|---:|---:|---:|
+| 640×480 resize+normalize (decode ngoài timer) | **2,456 ms** (407 FPS) | 1,900 ms (526 FPS) | — |
+| 640×480 fused decode + resize | 3,45 ms | **1,91 ms** | 8,81 ms |
+| 640×480 fused decode + resize (fair run) | **1,30–1,74 ms** | 2,01–2,09 ms | — |
+| 4K resize+normalize (decode ngoài timer) | **2,554 ms** (392 FPS) | 46,59 ms (21 FPS) | — |
+| 4K fused decode + resize | **39,65 ms** (25,2 FPS) | 47,03 ms | 144,23 ms |
+| 4K pipeline-only (fair run) | **1,82–2,14 ms** | 2,01–2,34 ms | — |
+
+Kernel fused BMP chỉ lấy các pixel nguồn cần cho lưới 224×224, nên input 4K vẫn
+gần chi phí ảnh nhỏ. Fidelity so với OpenCV ở fair E2E:
+`max_abs_diff = 1,07e-06` (đường không fused: `0,012805`).
+
+**Lưu ý:** số cũ trong `BENCHMARK_COMPETITOR_TKV.md` dùng dữ liệu tham chiếu và
+ước tính N=16 so với N=128; nên ưu tiên bảng LIVE/fair ở trên.
+
+---
+
+## 4. Cách đạt được tốc độ
+
+- `resize_normalize_chw_into` tái dùng buffer đích.
+- `vol3d_resample_trilinear_into` hoist field read + fast path 1 kênh
+  (B4: 32,45 → 23,21 ms).
+- `nms_filter` tiền tính area, early-reject cặp không chồng nhau, inline IoU
+  (B3: 6,21 → 3,99 ms scalar; 0,84–0,94 ms với `nms_filter_simd`).
+- `list_raw_ptr` + `write_f64_raw` / `read_f64_raw` bỏ ~750k lời gọi ảo
+  `List<double>` mỗi lần chạy.
+- Helper DLL AVX2 thuần TKV (`dist\TkvAvx2Kernel.dll`, biên dịch từ
+  `tools\tkv_avx2_kernel.tkv`) cung cấp `nms_filter_avx2` và
+  `resize_bmp_norm_avx2`.
+
+---
+
+## 5. Tái tạo
+
+```powershell
+cd D:\TokenVector.Vision
+
+# B1–B5, so sánh LIVE
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build_tokenvector.ps1 `
+  -Entry benchmarks\competitor_comparison.tkv -Output dist\competitor_comparison.exe
+.\dist\competitor_comparison.exe
+
+# Chạy fair, uncached
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_fair_benchmark.ps1
+
+# End-to-end ảnh thật
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build_tokenvector.ps1 `
+  -Entry benchmarks\e2e_benchmark.tkv -Output dist\e2e_benchmark.exe
+.\dist\e2e_benchmark.exe
 ```
-Pipeline 3-Pass Truyền thống (TorchVision / OpenCV):
-[Ảnh Byte HWC] ──> [Resize Bilinear] ──> Ghi vào RAM ──> Đọc từ RAM ──> [Normalize] ──> Ghi vào RAM ──> Đọc từ RAM ──> [Transpose CHW] ──> Tensor Đích
-(Nút thắt cổ chai: Quá nhiều lần đọc/ghi bộ nhớ RAM và làm tràn Cache)
 
-Toán tử Hợp nhất Fused 1-Pass của TokenVector.Vision:
-[Ảnh Byte HWC] ──> [ Thanh ghi CPU / L1 Cache: Nội suy Bilinear + Chuẩn hoá + Ánh xạ Layout ] ──> [ Tensor Planar Float CHW ]
-(0 lần đọc ghi RAM trung gian | 0 mảng đệm | Đúng 0 Bytes cấp phát GC)
-```
-
-1. **Tận dụng Thanh ghi CPU L1-Cache**: Giá trị nội suy không bao giờ bị ghi lùi vào RAM, toàn bộ phép tính $(val - \mu)/\sigma$ và chuyển vị layout được thực hiện trực tiếp trong thanh ghi SIMD `Vector256<float>`.
-2. **Triệt tiêu 100% GC Allocation**: Sử dụng thuần unmanaged pointer giúp loại bỏ hoàn toàn các đợt thu gom rác Stop-The-World của .NET Runtime.
-3. **Tăng tốc SIMD Toàn diện**: Toàn bộ thuật toán đều được viết tối ưu bằng intrinsics phần cứng `Avx2` và `Fma`.
+Không memoization, không cache input, không dùng input trùng lặp để tạo chiến
+thắng giả. Xem thêm [`BENCHMARK_COMPETITOR_TKV.md`](BENCHMARK_COMPETITOR_TKV.md),
+[`VISION_COMPETITORS.md`](VISION_COMPETITORS.md) và
+[`MEMOIZATION_NOTES.md`](MEMOIZATION_NOTES.md).

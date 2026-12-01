@@ -1,0 +1,50 @@
+# -*- coding: utf-8 -*-
+# Pure-TKV SIMD NMS benchmark: same 1000-box workload as B3, uncached.
+from vision_detection import BoxSet, nms_filter, nms_filter_simd
+
+REF_TORCH_NMS_MS = 1.0099
+
+
+def run() -> "i32":
+    seed(42)
+    boxes = BoxSet()
+    i = 0
+    while i < 1000:
+        x = uniform(0.0, 500.0)
+        y = uniform(0.0, 500.0)
+        w = uniform(10.0, 100.0)
+        h = uniform(10.0, 100.0)
+        score = uniform(0.0, 1.0)
+        idx = boxes.add(x, y, x + w, y + h, score, 0)
+        i = i + 1
+
+    a = nms_filter(boxes, 0.5, 0.1, 300)
+    b = nms_filter_simd(boxes, 0.5, 0.1, 300)
+    print("kept scalar=" + str(len(a)) + " simd=" + str(len(b)))
+    pi = 0
+    while pi < 12 and pi < len(a):
+        print("A" + str(pi) + "=" + str(a[pi]) + " B" + str(pi) + "=" + str(b[pi]))
+        pi = pi + 1
+    i = 0
+    while i < len(a) and i < len(b):
+        if a[i] != b[i]:
+            print("MISMATCH at " + str(i) + " scalar=" + str(a[i]) + " simd=" + str(b[i]))
+            break
+        i = i + 1
+
+    # warmup
+    i = 0
+    while i < 30:
+        r = nms_filter_simd(boxes, 0.5, 0.1, 300)
+        i = i + 1
+    t0 = time_perf()
+    i = 0
+    while i < 300:
+        r = nms_filter_simd(boxes, 0.5, 0.1, 300)
+        i = i + 1
+    t1 = time_perf()
+    ms = (t1 - t0) * 1000.0 / 300.0
+    print("NMS SIMD pure-TKV : " + str(ms) + " ms | kept=" + str(len(r)))
+    print("TorchVision LIVE  : " + str(REF_TORCH_NMS_MS) + " ms")
+    print("ratio torch/simd  : " + str(REF_TORCH_NMS_MS / ms))
+    return 0

@@ -1,0 +1,95 @@
+# -*- coding: utf-8 -*-
+# Helper-kernel bridge. The native helper is now built FROM TOKENVECTOR:
+#   tools\tkv_avx2_kernel.tkv  ->  tkvc-tv.exe -> IL -> ilasm /dll
+#   -> dist\TkvAvx2Kernel.dll  (see tools\build_avx2_dll.ps1)
+# Same algorithms/results as the scalar kernels; the DLL path lets the main
+# program call a self-contained compiled module via extern methods.
+
+__tkv_extern_assembly__ = ("TkvAvx2Kernel", None, "0:0:0:0")
+
+__tkv_extern_method__ = [
+    {"name": "tkv_nms_kernel", "assembly": "TkvAvx2Kernel",
+     "class": "TkvAvx2Kernel", "method": "avx2_nms_impl",
+     "params": ["i64", "i64", "i64", "i64", "i64", "i64",
+                "i32", "f64", "i32", "i64"],
+     "returns": "i32"},
+    {"name": "tkv_resize_kernel", "assembly": "TkvAvx2Kernel",
+     "class": "TkvAvx2Kernel", "method": "avx2_resize_impl",
+     "params": ["str", "i32", "i32", "f64", "f64", "f64",
+                "f64", "f64", "f64", "i64"],
+     "returns": "i32"},
+]
+
+from tv import image_buffer_create_float32_chw
+from vision_detection import nms_sort_indices_by_score
+
+
+def resize_bmp_norm_avx2(file_path: "str", target_width: "i32",
+                         target_height: "i32", mean: "list[f64]",
+                         std: "list[f64]") -> "ImageBuffer":
+    total = target_width * target_height * 3
+    outp = alloc_bytes(total * 4)
+    rc = tkv_resize_kernel(file_path, target_width, target_height,
+                           mean[0], mean[1], mean[2],
+                           std[0], std[1], std[2], outp)
+    if rc != 0:
+        raise ValueError("TokenVector resize kernel failed with code " + str(rc))
+    target = image_buffer_create_float32_chw(target_width, target_height, 3)
+    i = 0
+    while i < total:
+        target.data[i] = float(read_f32(outp, i * 4))
+        i = i + 1
+    return target
+
+
+def nms_filter_avx2(boxes: "BoxSet", iou_threshold: "f64",
+                    score_threshold: "f64",
+                    max_output_boxes: "i32") -> "list[i32]":
+    kept = []
+    count = boxes.count()
+    if count == 0:
+        return kept
+
+    candidates = []
+    i = 0
+    while i < count:
+        if boxes.scores[i] >= score_threshold:
+            candidates.append(i)
+        i = i + 1
+    valid_count = len(candidates)
+    if valid_count == 0:
+        return kept
+
+    nms_sort_indices_by_score(candidates, boxes.scores, 0, valid_count - 1)
+
+    nbytes = valid_count * 4
+    px1 = alloc_bytes(nbytes)
+    py1 = alloc_bytes(nbytes)
+    px2 = alloc_bytes(nbytes)
+    py2 = alloc_bytes(nbytes)
+    pa = alloc_bytes(nbytes)
+    pclass = alloc_bytes(nbytes)
+    i = 0
+    while i < valid_count:
+        bi = candidates[i]
+        x1 = boxes.x1[bi]
+        y1 = boxes.y1[bi]
+        x2 = boxes.x2[bi]
+        y2 = boxes.y2[bi]
+        area = (x2 - x1) * (y2 - y1)
+        r = write_f32(px1, i * 4, f32(x1))
+        r = write_f32(py1, i * 4, f32(y1))
+        r = write_f32(px2, i * 4, f32(x2))
+        r = write_f32(py2, i * 4, f32(y2))
+        r = write_f32(pa, i * 4, f32(area))
+        r = write_i32(pclass, i * 4, boxes.class_ids[bi])
+        i = i + 1
+
+    outkept = alloc_bytes(nbytes)
+    nkept = tkv_nms_kernel(px1, py1, px2, py2, pa, pclass, valid_count,
+                           iou_threshold, max_output_boxes, outkept)
+    i = 0
+    while i < nkept:
+        kept.append(candidates[read_i32(outkept, i * 4)])
+        i = i + 1
+    return kept

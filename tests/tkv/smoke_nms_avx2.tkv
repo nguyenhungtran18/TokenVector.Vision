@@ -1,0 +1,33 @@
+# -*- coding: utf-8 -*-
+# AVX2 NMS vs scalar NMS: same boxes, same thresholds, same kept indices.
+
+def check_i32(name: "str", got: "i32", want: "i32") -> "i32":
+    if got == want:
+        print("PASS " + name)
+        return 0
+    print("FAIL " + name + " got=" + str(got) + " want=" + str(want))
+    return 1
+
+
+def run() -> "i32":
+    seed(42)
+    boxes = BoxSet()
+    i = 0
+    while i < 1000:
+        x = uniform(0.0, 500.0)
+        y = uniform(0.0, 500.0)
+        w = uniform(10.0, 100.0)
+        h = uniform(10.0, 100.0)
+        sc = uniform(0.0, 1.0)
+        idx = boxes.add(x, y, x + w, y + h, sc, 0)
+        i = i + 1
+
+    a = nms_filter(boxes, 0.5, 0.1, 300)
+    b = nms_filter_avx2(boxes, 0.5, 0.1, 300)
+    fails = check_i32("nms_avx2.count", len(b), len(a))
+    i = 0
+    while i < len(a) and i < len(b):
+        fails = fails + check_i32("nms_avx2.idx" + str(i), b[i], a[i])
+        i = i + 1
+    print("smoke_nms_avx2 fails=" + str(fails))
+    return fails

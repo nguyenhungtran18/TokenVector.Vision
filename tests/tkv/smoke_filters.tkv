@@ -1,0 +1,48 @@
+# -*- coding: utf-8 -*-
+# TokenVector.Vision -> .tkv port: Filters smoke test.
+# Exit code 0 = all checks passed.
+
+def check_i32(name: "str", got: "i32", want: "i32") -> "i32":
+    if got == want:
+        print("PASS " + name)
+        return 0
+    print("FAIL " + name + " got=" + str(got) + " want=" + str(want))
+    return 1
+
+
+def run() -> "i32":
+    fails = 0
+
+    # Identity 3x3 convolution keeps every byte value.
+    src = image_buffer_create_rgb(3, 3)
+    for y in range(3):
+        for x in range(3):
+            v = float((x + y * 3) * 10)
+            buf_set(src.data, src.stride_elems, 0, 0, 3, x, y, 0, v)
+    kernel = [0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]
+    k = conv2d_flatten_kernel(kernel, 3, 3)
+    fails = fails + check_i32("conv2d.kernel_len", len(k), 9)
+    out = conv2d_apply(src, k, 3, 3)
+    fails = fails + check_i32("conv2d.identity", int(buf_get(out.data, out.stride_elems, 0, 0, 3, 2, 1, 0)), 50)
+
+    # Gaussian 1D kernel is normalised and symmetric.
+    gk = gaussian_kernel_1d(1.0, 5)
+    s = 0.0
+    for i in range(len(gk)):
+        s = s + gk[i]
+    fails = fails + check_i32("gaussian.kernel_len", len(gk), 5)
+    fails = fails + check_i32("gaussian.sum", int(s * 1000.0 + 0.5), 1000)
+    fails = fails + check_i32("gaussian.symmetric", int(gk[0] * 100000.0), int(gk[4] * 100000.0))
+
+    # Sobel and Canny on a constant image produce no edges.
+    flat = image_buffer_create_grayscale(8, 8)
+    sobel = edge_sobel(flat)
+    fails = fails + check_i32("sobel.flat", int(buf_get(sobel.data, sobel.stride_elems, 0, 0, 1, 4, 4, 0)), 0)
+    lap = edge_laplacian(flat)
+    fails = fails + check_i32("laplacian.flat", int(buf_get(lap.data, lap.stride_elems, 0, 0, 1, 4, 4, 0)), 0)
+    fails = fails + check_i32("canny.validate", canny_validate(50.0, 150.0), 1)
+    edges = canny_apply(flat, 50.0, 150.0, 1.0)
+    fails = fails + check_i32("canny.flat", int(buf_get(edges.data, edges.stride_elems, 0, 0, 1, 4, 4, 0)), 0)
+
+    print("smoke_filters fails=" + str(fails))
+    return fails

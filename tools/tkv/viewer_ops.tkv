@@ -1,0 +1,252 @@
+# -*- coding: utf-8 -*-
+# viewer_ops.tkv - pure TKV helper for tools\view_image.ps1.
+# Modes (TV_MODE env):
+#   decode   : decode native TKV image (BMP/QOI/PNM, or base64-text variant)
+#              -> optional resize/channel/boxes -> write payload file (KV line + base64 RGB).
+#   payload  : same ops on an existing base64 RGB payload (w/h/c on first line).
+# Env: TV_IN, TV_OUT, TV_W, TV_H, TV_CHANNEL, TV_BOXES.
+# Exit code: 0 success, nonzero on failure (invalid input/box/geometry).
+
+def _kv(meta: "str", key: "str") -> "str":
+    parts = meta.split(";")
+    for p in parts:
+        kv = p.split("=")
+        if len(kv) == 2 and kv[0].strip() == key:
+            return kv[1].strip()
+    return ""
+
+def _parse_int(s: "str") -> "i32":
+    if len(s.strip()) == 0:
+        return 0
+    return int(float(s.strip()))
+
+def _apply_channel(img: "ImageBuffer", channel: "str") -> "ImageBuffer":
+    if channel == "all":
+        return img
+    for y in range(img.height):
+        for x in range(img.width):
+            base = buf_row_base(img.stride_elems, img.origin_x, img.origin_y, 3, y) + x * 3
+            if channel == "R":
+                img.data[base + 1] = 0.0
+                img.data[base + 2] = 0.0
+            elif channel == "G":
+                img.data[base] = 0.0
+                img.data[base + 2] = 0.0
+            elif channel == "B":
+                img.data[base] = 0.0
+                img.data[base + 1] = 0.0
+    return img
+
+def _to_rgb(img: "ImageBuffer") -> "ImageBuffer":
+    if img.channels == 3:
+        # still copy to a clean RGB buffer with origin 0
+        out = image_buffer_create_rgb(img.width, img.height)
+        for y in range(img.height):
+            for x in range(img.width):
+                for c in range(3):
+                    v = buf_get(img.data, img.stride_elems, img.origin_x,
+                                img.origin_y, img.channels, x, y, c)
+                    buf_set(out.data, out.stride_elems, 0, 0, 3, x, y, c, v)
+        return out
+    if img.channels == 1:
+        out = image_buffer_create_rgb(img.width, img.height)
+        for y in range(img.height):
+            for x in range(img.width):
+                v = buf_get(img.data, img.stride_elems, img.origin_x,
+                            img.origin_y, 1, x, y, 0)
+                buf_set(out.data, out.stride_elems, 0, 0, 3, x, y, 0, v)
+                buf_set(out.data, out.stride_elems, 0, 0, 3, x, y, 1, v)
+                buf_set(out.data, out.stride_elems, 0, 0, 3, x, y, 2, v)
+        return out
+    # channels == 4 (or other): take first 3.
+    out = image_buffer_create_rgb(img.width, img.height)
+    for y in range(img.height):
+        for x in range(img.width):
+            for c in range(3):
+                v = buf_get(img.data, img.stride_elems, img.origin_x,
+                            img.origin_y, img.channels, x, y, c)
+                buf_set(out.data, out.stride_elems, 0, 0, 3, x, y, c, v)
+    return out
+
+def _write_payload(out_path: "str", w: "i32", h: "i32", src_w: "i32",
+                   src_h: "i32", src_c: "i32", channel: "str",
+                   box_count: "i32", img: "ImageBuffer") -> "i32":
+    rgb = []
+    for y in range(img.height):
+        for x in range(img.width):
+            for c in range(3):
+                v = buf_get(img.data, img.stride_elems, img.origin_x,
+                            img.origin_y, 3, x, y, c)
+                rgb.append(codec_byte_of(v))
+    b64 = codec_bytes_to_text(rgb)
+    meta = ("w=" + str(w) + ";h=" + str(h) + ";c=3" +
+            ";src_w=" + str(src_w) + ";src_h=" + str(src_h) +
+            ";src_c=" + str(src_c) + ";channel=" + channel +
+            ";boxes=" + str(box_count))
+    path_write_text(out_path, meta + "\n" + b64)
+    return 0
+
+def _apply_boxes(img: "ImageBuffer", boxes_csv: "str") -> "i32":
+    csv = boxes_csv.strip()
+    if len(csv) == 0:
+        return 0
+    groups = csv.split(";")
+    xs = []
+    ys = []
+    xe = []
+    ye = []
+    scores = []
+    classes = []
+    count = 0
+    for g in groups:
+        g2 = g.strip()
+        if len(g2) == 0:
+            continue
+        fields = g2.split(",")
+        if len(fields) != 6:
+            raise ValueError("invalid box (need 6 fields): " + g2)
+        x1 = float(fields[0].strip())
+        y1 = float(fields[1].strip())
+        x2 = float(fields[2].strip())
+        y2 = float(fields[3].strip())
+        sc = float(fields[4].strip())
+        cl = int(float(fields[5].strip()))
+        # Clip out-of-image coordinates instead of rejecting (acceptance:
+        # "box ngoài ảnh được clip"). Reject only malformed/degenerate boxes.
+        if x1 < 0.0:
+            x1 = 0.0
+        if y1 < 0.0:
+            y1 = 0.0
+        if x2 > float(img.width):
+            x2 = float(img.width)
+        if y2 > float(img.height):
+            y2 = float(img.height)
+        if x2 < x1 or y2 < y1:
+            raise ValueError("invalid box (x2<x1 or y2<y1): " + g2)
+        xs.append(x1)
+        ys.append(y1)
+        xe.append(x2)
+        ye.append(y2)
+        scores.append(sc)
+        classes.append(cl)
+        count = count + 1
+
+    for i in range(count):
+        one_x = [xs[i]]
+        one_y = [ys[i]]
+        one_xe = [xe[i]]
+        one_ye = [ye[i]]
+        label = str(classes[i]) + " " + str(scores[i])
+        color = painter_color_green()
+        if classes[i] == 0:
+            color = painter_color_red()
+        elif classes[i] == 2:
+            color = painter_color_blue()
+        elif classes[i] == 3:
+            color = painter_color_yellow()
+        painter_draw_bounding_box(img, one_x, one_y, one_xe, one_ye,
+                                  0, label, color, 1, 0.0)
+    return count
+
+def run() -> "i32":
+    mode = os_getenv("TV_MODE")
+    if len(mode) == 0:
+        mode = "decode"
+    out_path = os_getenv("TV_OUT")
+    if len(out_path) == 0:
+        print("ERROR: TV_OUT missing")
+        return 1
+
+    channel = os_getenv("TV_CHANNEL")
+    if len(channel) == 0:
+        channel = "all"
+    if channel != "all" and channel != "R" and channel != "G" and channel != "B":
+        print("ERROR: bad TV_CHANNEL")
+        return 1
+
+    target_w = 0
+    tw = os_getenv("TV_W")
+    if len(tw) > 0:
+        target_w = _parse_int(tw)
+    target_h = 0
+    th = os_getenv("TV_H")
+    if len(th) > 0:
+        target_h = _parse_int(th)
+    if (target_w > 0) != (target_h > 0):
+        print("ERROR: TV_W and TV_H must both be set")
+        return 1
+    if target_w < 0 or target_h < 0:
+        print("ERROR: bad geometry")
+        return 1
+
+    boxes_csv = os_getenv("TV_BOXES")
+
+    src_w = 0
+    src_h = 0
+    src_c = 3
+    img = None
+
+    if mode == "decode":
+        in_path = os_getenv("TV_IN")
+        if len(in_path) == 0:
+            print("ERROR: TV_IN missing")
+            return 1
+        img = codec_decode_file_new(in_path)
+        src_w = img.width
+        src_h = img.height
+        src_c = img.channels
+    elif mode == "payload":
+        in_path = os_getenv("TV_IN")
+        if len(in_path) == 0:
+            print("ERROR: TV_IN missing")
+            return 1
+        txt = path_read_text(in_path)
+        lines = txt.split("\n")
+        if len(lines) < 2:
+            print("ERROR: payload missing rgb")
+            return 1
+        meta = lines[0]
+        w0 = _parse_int(_kv(meta, "w"))
+        h0 = _parse_int(_kv(meta, "h"))
+        if w0 <= 0 or h0 <= 0:
+            print("ERROR: bad payload dims")
+            return 1
+        src_w = w0
+        src_h = h0
+        src_c = _parse_int(_kv(meta, "src_c"))
+        if src_c <= 0:
+            src_c = 3
+        rgb = codec_text_to_bytes(lines[1])
+        img = image_buffer_create_rgb(w0, h0)
+        idx = 0
+        for y in range(h0):
+            for x in range(w0):
+                for c in range(3):
+                    if idx < len(rgb):
+                        img.data[y * w0 * 3 + x * 3 + c] = float(rgb[idx])
+                    idx = idx + 1
+    else:
+        print("ERROR: bad TV_MODE")
+        return 1
+
+    # resize
+    if target_w > 0 and target_h > 0:
+        if target_w != img.width or target_h != img.height:
+            img = resize_bilinear(img, target_w, target_h)
+
+    # convert to RGB for preview
+    rgb_img = _to_rgb(img)
+    img = rgb_img
+
+    # channel
+    img = _apply_channel(img, channel)
+
+    # boxes
+    box_count = _apply_boxes(img, boxes_csv)
+
+    # write payload
+    _write_payload(out_path, img.width, img.height, src_w, src_h, src_c,
+                   channel, box_count, img)
+    print("OK w=" + str(img.width) + " h=" + str(img.height) +
+          " boxes=" + str(box_count))
+    return 0

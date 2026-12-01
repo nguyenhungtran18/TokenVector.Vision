@@ -1,0 +1,291 @@
+# Copyright (c) TokenVector Project. All rights reserved.
+# Licensed under the MIT License.
+#
+# TV-1001: TokenVector (`.tkv`) translation of the TokenVector.Vision
+# **Transforms/ComposePipeline** module.
+# Source of truth (reference implementation, 1:1 sections):
+#   Transforms/ComposePipeline (sealed class ComposePipeline)
+#     ctor / Transforms     -> compose_create / compose_transform_count
+#     Add                   -> compose_add
+#     Resize                -> compose_resize
+#     CenterCrop            -> compose_center_crop
+#     RandomCrop            -> compose_random_crop
+#     HorizontalFlip        -> compose_horizontal_flip
+#     VerticalFlip          -> compose_vertical_flip
+#     Rotate                -> compose_rotate
+#     ColorJitter           -> compose_color_jitter
+#     Normalize             -> compose_normalize
+#     NormalizeImageNet     -> compose_normalize_imagenet
+#     ToCHW                 -> compose_to_chw
+#     Execute               -> compose_execute
+#
+# Fidelity notes:
+#   - IVisionTransform is an interface with no TV-1001 equivalent (no function
+#     pointers in this form). Each registered transform is therefore a kind
+#     code in `kinds` plus parallel parameter slots; this is the same
+#     parallel-list convention used for record sets elsewhere in the port.
+#     Execution dispatches to the already-ported kernels by kind code.
+#   - The optional/default parameters (`mode = Bilinear`, `seed = null`,
+#     ColorJitter's three zeroes) are explicit arguments here. `has_seed`
+#     carries the C# `int?` tri-state: 0 means null, 1 means reseed first.
+#   - Validation that the C# constructors perform at *Add* time is kept at the
+#     same point (positive resize/crop sizes; `normalize_validate` for mean/std).
+#     `ArgumentNullException.ThrowIfNull(transform/input)` cannot be expressed
+#     because typed parameters cannot be null.
+#   - `Execute` keeps the C# buffer lifetime rule: the produced buffer of step
+#     i is disposed before step i+1 overwrites `current`, except after the
+#     first step and except when `current` is still the caller's input (checked
+#     with `id`, the TV-1001 identity builtin). The final buffer is returned
+#     undisposed. No registered transform returns the input itself.
+#   - `ImageNet` static singleton -> `imagenet_mean` / `imagenet_std` from
+#     vision_normalize.tkv, with the inverse standard deviation precomputed
+#     once at Add time as in the NormalizeTransform constructor.
+
+from tv import id
+from tv import image_buffer_create
+from vision_resize import resize_apply
+from vision_crop_transforms import center_crop_apply, random_crop_apply
+from vision_geometric import geometric_horizontal_flip, geometric_vertical_flip, geometric_rotate
+from vision_photometric import color_jitter_apply
+from vision_normalize import imagenet_mean, imagenet_std, normalize_validate, normalize_inv_std, normalize_apply
+from vision_layout_transforms import layout_to_chw
+
+COMPOSE_KIND_RESIZE = 1
+COMPOSE_KIND_CENTER_CROP = 2
+COMPOSE_KIND_RANDOM_CROP = 3
+COMPOSE_KIND_HORIZONTAL_FLIP = 4
+COMPOSE_KIND_VERTICAL_FLIP = 5
+COMPOSE_KIND_ROTATE = 6
+COMPOSE_KIND_COLOR_JITTER = 7
+COMPOSE_KIND_NORMALIZE = 8
+COMPOSE_KIND_TO_CHW = 9
+
+_COMPOSE_INTERPOLATION_BILINEAR = 1
+
+
+class ComposePipeline:
+    kinds: "list[i32]"
+    p1: "list[i32]"
+    p2: "list[i32]"
+    p3: "list[i32]"
+    seed: "list[i32]"
+    has_seed: "list[i32]"
+    f1: "list[f64]"
+    f2: "list[f64]"
+    f3: "list[f64]"
+    mean: "list[list[f64]]"
+    inv_std: "list[list[f64]]"
+
+    def __init__(self):
+        self.kinds = []
+        self.p1 = []
+        self.p2 = []
+        self.p3 = []
+        self.seed = []
+        self.has_seed = []
+        self.f1 = []
+        self.f2 = []
+        self.f3 = []
+        self.mean = []
+        self.inv_std = []
+
+    def count(self) -> "i32":
+        return len(self.kinds)
+
+
+# C# `new ComposePipeline()`.
+def compose_create() -> "ComposePipeline":
+    return ComposePipeline()
+
+
+# C# `Transforms` property (count form; there is no list-of-objects surface).
+def compose_transform_count(pipeline: "ComposePipeline") -> "i32":
+    return pipeline.count()
+
+
+# A typed empty list, used for slots that carry no mean/std. An untyped `[]`
+# local cannot be appended to `list[list[f64]]` (runtime type mismatch), so the
+# empty list is produced by a function with an explicit return annotation.
+def compose_empty_f64_list() -> "list[f64]":
+    out = []
+    return out
+
+
+# C# Add(IVisionTransform transform). The kind code takes the place of the
+# transform object; all parallel slot lists receive one entry.
+def compose_add(pipeline: "ComposePipeline", kind: "i32") -> "ComposePipeline":
+    pipeline.kinds.append(kind)
+    pipeline.p1.append(0)
+    pipeline.p2.append(0)
+    pipeline.p3.append(0)
+    pipeline.seed.append(0)
+    pipeline.has_seed.append(0)
+    pipeline.f1.append(0.0)
+    pipeline.f2.append(0.0)
+    pipeline.f3.append(0.0)
+    empty_mean = compose_empty_f64_list()
+    empty_inv = compose_empty_f64_list()
+    pipeline.mean.append(empty_mean)
+    pipeline.inv_std.append(empty_inv)
+    return pipeline
+
+
+# C# Resize(width, height, mode = Bilinear).
+def compose_resize(pipeline: "ComposePipeline", width: "i32", height: "i32",
+                   mode: "i32") -> "ComposePipeline":
+    if width <= 0:
+        raise ValueError("targetWidth must be positive.")
+    if height <= 0:
+        raise ValueError("targetHeight must be positive.")
+    compose_add(pipeline, COMPOSE_KIND_RESIZE)
+    idx = len(pipeline.kinds) - 1
+    pipeline.p1[idx] = width
+    pipeline.p2[idx] = height
+    pipeline.p3[idx] = mode
+    return pipeline
+
+
+# C# CenterCrop(width, height): ctor validation stays at Add time.
+def compose_center_crop(pipeline: "ComposePipeline", width: "i32",
+                        height: "i32") -> "ComposePipeline":
+    if width <= 0:
+        raise ValueError("targetWidth must be positive.")
+    if height <= 0:
+        raise ValueError("targetHeight must be positive.")
+    compose_add(pipeline, COMPOSE_KIND_CENTER_CROP)
+    idx = len(pipeline.kinds) - 1
+    pipeline.p1[idx] = width
+    pipeline.p2[idx] = height
+    return pipeline
+
+
+# C# RandomCrop(width, height, int? seed = null).
+def compose_random_crop(pipeline: "ComposePipeline", width: "i32",
+                        height: "i32", seed: "i32",
+                        has_seed: "i32") -> "ComposePipeline":
+    if width <= 0:
+        raise ValueError("targetWidth must be positive.")
+    if height <= 0:
+        raise ValueError("targetHeight must be positive.")
+    compose_add(pipeline, COMPOSE_KIND_RANDOM_CROP)
+    idx = len(pipeline.kinds) - 1
+    pipeline.p1[idx] = width
+    pipeline.p2[idx] = height
+    pipeline.seed[idx] = seed
+    pipeline.has_seed[idx] = has_seed
+    return pipeline
+
+
+# C# HorizontalFlip().
+def compose_horizontal_flip(pipeline: "ComposePipeline") -> "ComposePipeline":
+    return compose_add(pipeline, COMPOSE_KIND_HORIZONTAL_FLIP)
+
+
+# C# VerticalFlip().
+def compose_vertical_flip(pipeline: "ComposePipeline") -> "ComposePipeline":
+    return compose_add(pipeline, COMPOSE_KIND_VERTICAL_FLIP)
+
+
+# C# Rotate(degrees): the geometric kernel ignores `mode`, but the C# default
+# (Bilinear) is stored for interface parity.
+def compose_rotate(pipeline: "ComposePipeline", degrees: "f64") -> "ComposePipeline":
+    compose_add(pipeline, COMPOSE_KIND_ROTATE)
+    idx = len(pipeline.kinds) - 1
+    pipeline.f1[idx] = degrees
+    pipeline.p3[idx] = _COMPOSE_INTERPOLATION_BILINEAR
+    return pipeline
+
+
+# C# ColorJitter(brightness = 0, contrast = 0, saturation = 0).
+def compose_color_jitter(pipeline: "ComposePipeline", brightness: "f64",
+                         contrast: "f64", saturation: "f64") -> "ComposePipeline":
+    compose_add(pipeline, COMPOSE_KIND_COLOR_JITTER)
+    idx = len(pipeline.kinds) - 1
+    pipeline.f1[idx] = brightness
+    pipeline.f2[idx] = contrast
+    pipeline.f3[idx] = saturation
+    return pipeline
+
+
+# C# `(float[])mean.Clone()`: keep a private copy so later caller mutation of
+# the array cannot change a transform already registered in the pipeline.
+def compose_clone_f64(values: "list[f64]") -> "list[f64]":
+    out = []
+    for i in range(len(values)):
+        out.append(values[i])
+    return out
+
+
+# C# Normalize(mean, std): the constructor clones and validates both arrays
+# and precomputes the inverse std at Add time.
+def compose_normalize(pipeline: "ComposePipeline", mean: "list[f64]",
+                      std: "list[f64]") -> "ComposePipeline":
+    normalize_validate(mean, std)
+    copied_mean = compose_clone_f64(mean)
+    inv_std = normalize_inv_std(std)
+    compose_add(pipeline, COMPOSE_KIND_NORMALIZE)
+    idx = len(pipeline.kinds) - 1
+    pipeline.mean[idx] = copied_mean
+    pipeline.inv_std[idx] = inv_std
+    return pipeline
+
+
+# C# NormalizeImageNet() -> Add(NormalizeTransform.ImageNet).
+def compose_normalize_imagenet(pipeline: "ComposePipeline") -> "ComposePipeline":
+    mean = imagenet_mean()
+    std = imagenet_std()
+    return compose_normalize(pipeline, mean, std)
+
+
+# C# ToCHW() -> Add(LayoutTransforms.ToCHW).
+def compose_to_chw(pipeline: "ComposePipeline") -> "ComposePipeline":
+    return compose_add(pipeline, COMPOSE_KIND_TO_CHW)
+
+
+# C# Execute(input): sequential dispatch with the same intermediate-buffer
+# disposal rule and the same empty-pipeline passthrough.
+def compose_execute(pipeline: "ComposePipeline", input: "ImageBuffer") -> "ImageBuffer":
+    count = len(pipeline.kinds)
+    if count == 0:
+        return input
+
+    current = input
+    is_first = 1
+    input_identity = id(input)
+
+    for i in range(count):
+        kind = pipeline.kinds[i]
+        next_buffer = current
+
+        if kind == COMPOSE_KIND_RESIZE:
+            next_buffer = resize_apply(current, pipeline.p1[i], pipeline.p2[i],
+                                       pipeline.p3[i])
+        elif kind == COMPOSE_KIND_CENTER_CROP:
+            next_buffer = center_crop_apply(current, pipeline.p1[i], pipeline.p2[i])
+        elif kind == COMPOSE_KIND_RANDOM_CROP:
+            next_buffer = random_crop_apply(current, pipeline.p1[i], pipeline.p2[i],
+                                            pipeline.seed[i], pipeline.has_seed[i])
+        elif kind == COMPOSE_KIND_HORIZONTAL_FLIP:
+            next_buffer = geometric_horizontal_flip(current)
+        elif kind == COMPOSE_KIND_VERTICAL_FLIP:
+            next_buffer = geometric_vertical_flip(current)
+        elif kind == COMPOSE_KIND_ROTATE:
+            next_buffer = geometric_rotate(current, pipeline.f1[i], pipeline.p3[i])
+        elif kind == COMPOSE_KIND_COLOR_JITTER:
+            next_buffer = color_jitter_apply(current, pipeline.f1[i],
+                                             pipeline.f2[i], pipeline.f3[i])
+        elif kind == COMPOSE_KIND_NORMALIZE:
+            next_buffer = normalize_apply(current, pipeline.mean[i],
+                                          pipeline.inv_std[i])
+        elif kind == COMPOSE_KIND_TO_CHW:
+            next_buffer = layout_to_chw(current)
+        else:
+            raise ValueError("Unsupported transform kind in ComposePipeline.")
+
+        if is_first == 0 and id(current) != input_identity:
+            current.dispose()
+
+        current = next_buffer
+        is_first = 0
+
+    return current

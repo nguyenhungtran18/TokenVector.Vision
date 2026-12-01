@@ -1,0 +1,56 @@
+# -*- coding: utf-8 -*-
+# TokenVector.Vision -> .tkv port: Resize / Fused / Compose smoke test.
+# Exit code 0 = all checks passed.
+
+def check_i32(name: "str", got: "i32", want: "i32") -> "i32":
+    if got == want:
+        print("PASS " + name)
+        return 0
+    print("FAIL " + name + " got=" + str(got) + " want=" + str(want))
+    return 1
+
+
+def run() -> "i32":
+    fails = 0
+
+    src = image_buffer_create_rgb(4, 2)
+    v = 10.0
+    for y in range(2):
+        for x in range(4):
+            buf_set(src.data, src.stride_elems, 0, 0, 3, x, y, 0, v)
+            v = v + 10.0
+
+    near = resize_apply(src, 2, 1, INTERPOLATION_NEAREST)
+    fails = fails + check_i32("resize.nearest.w", near.width, 2)
+    fails = fails + check_i32("resize.nearest.h", near.height, 1)
+    fails = fails + check_i32("resize.nearest.p0", int(buf_get(near.data, near.stride_elems, 0, 0, 3, 0, 0, 0)), 10)
+    fails = fails + check_i32("resize.nearest.p1", int(buf_get(near.data, near.stride_elems, 0, 0, 3, 1, 0, 0)), 30)
+
+    bil = resize_bilinear(src, 4, 2)
+    fails = fails + check_i32("resize.bilinear.w", bil.width, 4)
+    fails = fails + check_i32("resize.bilinear.p0", int(buf_get(bil.data, bil.stride_elems, 0, 0, 3, 0, 0, 0)), 10)
+
+    white = image_buffer_create_rgb(4, 4)
+    buf_fill(white.data, 255.0)
+    zero = [0.0, 0.0, 0.0]
+    one = [1.0, 1.0, 1.0]
+    fused = resize_normalize_chw(white, 2, 2, zero, one)
+    fails = fails + check_i32("fused.w", fused.width, 2)
+    fails = fails + check_i32("fused.layout", fused.layout, MEMORY_LAYOUT_CHW)
+    fails = fails + check_i32("fused.value", int(fused.data[0] * 100.0 + 0.5), 100)
+
+    lb = letterbox_normalize_chw(white, 2, 2, zero, one, 114.0)
+    fails = fails + check_i32("letterbox_fused.w", lb.buffer.width, 2)
+    fails = fails + check_i32("letterbox_fused.pad_x", lb.metadata.pad_x, 0)
+
+    pipe = compose_create()
+    pipe = compose_resize(pipe, 2, 2, INTERPOLATION_NEAREST)
+    pipe = compose_center_crop(pipe, 2, 2)
+    pipe = compose_to_chw(pipe)
+    fails = fails + check_i32("compose.count", compose_transform_count(pipe), 3)
+    out = compose_execute(pipe, white)
+    fails = fails + check_i32("compose.out.w", out.width, 2)
+    fails = fails + check_i32("compose.out.layout", out.layout, MEMORY_LAYOUT_CHW)
+
+    print("smoke_pipeline fails=" + str(fails))
+    return fails

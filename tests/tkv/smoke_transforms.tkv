@@ -1,0 +1,79 @@
+# -*- coding: utf-8 -*-
+# TokenVector.Vision -> .tkv port: Transforms smoke test.
+# Exit code 0 = all checks passed.
+
+def check_i32(name: "str", got: "i32", want: "i32") -> "i32":
+    if got == want:
+        print("PASS " + name)
+        return 0
+    print("FAIL " + name + " got=" + str(got) + " want=" + str(want))
+    return 1
+
+
+def run() -> "i32":
+    fails = 0
+
+    # --- geometric flips ---------------------------------------------------
+    src = image_buffer_create_rgb(3, 2)
+    v = 0.0
+    for y in range(2):
+        for x in range(3):
+            for c in range(3):
+                buf_set(src.data, src.stride_elems, 0, 0, src.channels, x, y, c, v)
+                v = v + 1.0
+    hf = geometric_horizontal_flip(src)
+    fails = fails + check_i32("hflip.x0", int(buf_get(hf.data, hf.stride_elems, 0, 0, 3, 0, 0, 0)), 6)
+    fails = fails + check_i32("hflip.x2", int(buf_get(hf.data, hf.stride_elems, 0, 0, 3, 2, 0, 0)), 0)
+    vf = geometric_vertical_flip(src)
+    fails = fails + check_i32("vflip.y0", int(buf_get(vf.data, vf.stride_elems, 0, 0, 3, 0, 0, 0)), 9)
+    fails = fails + check_i32("vflip.y1", int(buf_get(vf.data, vf.stride_elems, 0, 0, 3, 0, 1, 0)), 0)
+
+    # --- layout HWC <-> CHW ------------------------------------------------
+    fhwc = image_buffer_create_float32_hwc(2, 2, 3)
+    i = 0.0
+    for y in range(2):
+        for x in range(2):
+            for c in range(3):
+                buf_set(fhwc.data, fhwc.stride_elems, 0, 0, 3, x, y, c, i)
+                i = i + 1.0
+    chw = layout_to_chw(fhwc)
+    fails = fails + check_i32("chw.c1p0", int(chw.data[4]), 1)
+    fails = fails + check_i32("chw.c2p3", int(chw.data[11]), 11)
+    back = layout_to_hwc(chw)
+    fails = fails + check_i32("hwc.roundtrip", int(buf_get(back.data, back.stride_elems, 0, 0, 3, 1, 1, 2)), 11)
+
+    # --- crop / pad --------------------------------------------------------
+    crop = center_crop_apply(src, 2, 1)
+    fails = fails + check_i32("center_crop.w", crop.width, 2)
+    fails = fails + check_i32("center_crop.first", int(crop.data[0]), 0)
+    padded = pad_apply(src, 1, 7.0)
+    fails = fails + check_i32("pad.w", padded.width, 5)
+    fails = fails + check_i32("pad.fill", int(buf_get(padded.data, padded.stride_elems, 0, 0, 3, 0, 0, 0)), 7)
+    fails = fails + check_i32("pad.copy", int(buf_get(padded.data, padded.stride_elems, 0, 0, 3, 1, 1, 0)), 0)
+
+    # --- photometric: identity parameters ----------------------------------
+    jit = color_jitter_apply(src, 0.0, 0.0, 0.0)
+    fails = fails + check_i32("color_jitter_identity", int(buf_get(jit.data, jit.stride_elems, 0, 0, 3, 2, 1, 2)), 17)
+    gam = adjust_gamma_apply(src, 1.0)
+    fails = fails + check_i32("gamma_identity", int(buf_get(gam.data, gam.stride_elems, 0, 0, 3, 1, 0, 1)), 4)
+    gray = grayscale_apply(image_buffer_create_rgb(1, 1))
+    fails = fails + check_i32("grayscale.black", int(gray.data[0]), 0)
+
+    red = image_buffer_create_rgb(1, 1)
+    buf_set(red.data, red.stride_elems, 0, 0, 3, 0, 0, 0, 255.0)
+    gray = grayscale_apply(red)
+    fails = fails + check_i32("grayscale.red_601", int(gray.data[0]), 76)
+
+    # --- normalize CHW -----------------------------------------------------
+    fchw = image_buffer_create_float32_chw(1, 1, 3)
+    fchw.data[0] = 0.75
+    fchw.data[1] = 0.75
+    fchw.data[2] = 0.75
+    mean = [0.5, 0.5, 0.5]
+    inv = normalize_inv_std([0.5, 0.5, 0.5])
+    norm = normalize_apply(fchw, mean, inv)
+    fails = fails + check_i32("normalize_chw", int(norm.data[0] * 100.0 + 0.5), 50)
+    fails = fails + check_i32("normalize_validate", normalize_validate(mean, [0.5, 0.5, 0.5]), 1)
+
+    print("smoke_transforms fails=" + str(fails))
+    return fails

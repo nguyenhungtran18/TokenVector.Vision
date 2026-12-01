@@ -1,0 +1,76 @@
+# -*- coding: utf-8 -*-
+# TokenVector.Vision -> .tkv port: Volumetric / Drawing / NumericsBridge smoke test.
+# Exit code 0 = all checks passed.
+
+def check_i32(name: "str", got: "i32", want: "i32") -> "i32":
+    if got == want:
+        print("PASS " + name)
+        return 0
+    print("FAIL " + name + " got=" + str(got) + " want=" + str(want))
+    return 1
+
+
+def run() -> "i32":
+    fails = 0
+
+    # --- Volume3D ----------------------------------------------------------
+    vol = vol3d_create_float32(2, 2, 2, 1)
+    vol3d_set(vol, 1, 1, 1, 0, 9.0)
+    fails = fails + check_i32("vol3d.get", int(vol3d_get(vol, 1, 1, 1, 0)), 9)
+    fails = fails + check_i32("vol3d.voxels", vol3d_info_total_voxels(vol3d_info(vol)), 8)
+    sl = vol3d_get_slice(vol, 1)
+    fails = fails + check_i32("vol3d.slice.w", sl.width, 2)
+    fails = fails + check_i32("vol3d.slice.pixel", int(buf_get(sl.data, sl.stride_elems, sl.origin_x, sl.origin_y, sl.channels, 1, 1, 0)), 9)
+    sub = vol3d_extract_subvolume(vol, 0, 0, 0, 1, 2, 2)
+    fails = fails + check_i32("vol3d.sub.depth", vol3d_depth(sub), 1)
+
+    flat = vol3d_create_float32(3, 3, 3, 1)
+    vol3d_fill_float(flat, 2.0)
+    box = vol3d_filter_box(flat)
+    fails = fails + check_i32("vol3d.box_filter", int(vol3d_get(box, 1, 1, 1, 0)), 2)
+    pool = vol3d_max_pool(flat)
+    fails = fails + check_i32("vol3d.maxpool.depth", vol3d_depth(pool), 1)
+    fails = fails + check_i32("vol3d.maxpool.value", int(vol3d_get(pool, 0, 0, 0, 0)), 2)
+
+    bvol = vol3d_create_byte(2, 2, 2, 1)
+    vol3d_set_byte(bvol, 0, 0, 0, 0, 37)
+    fails = fails + check_i32("vol3d.byte", vol3d_get_byte(bvol, 0, 0, 0, 0), 37)
+
+    # --- ImagePainter ------------------------------------------------------
+    img = image_buffer_create_rgb(16, 16)
+    red = painter_color(200, 10, 20)
+    rc = painter_set_pixel(img, 3, 4, red)
+    fails = fails + check_i32("painter.set_pixel", rc, 0)
+    fails = fails + check_i32("painter.pixel.r", int(buf_get(img.data, img.stride_elems, 0, 0, 3, 3, 4, 0)), 200)
+    green = painter_color_green()
+    painter_draw_rectangle(img, 1, 1, 6, 4, green, 1)
+    fails = fails + check_i32("painter.rect", int(buf_get(img.data, img.stride_elems, 0, 0, 3, 1, 1, 1)), 255)
+
+    font = painter_font8x8_create()
+    fails = fails + check_i32("painter.font.rows", len(font) > 0, 1)
+    painter_draw_text(img, "A", 0, 0, painter_color_white(), 1)
+
+    bx1 = [2.0]
+    by1 = [2.0]
+    bx2 = [8.0]
+    by2 = [6.0]
+    painter_draw_bounding_box(img, bx1, by1, bx2, by2, 0, "OBJ", red, 2, 0.2)
+
+    # --- NumericsBridge ----------------------------------------------------
+    view = nb_to_nd_array_view(image_buffer_create_rgb(4, 3), MEMORY_LAYOUT_CHW)
+    fails = fails + check_i32("bridge.rank", view.rank, 3)
+    fails = fails + check_i32("bridge.shape0", view.shape0, 3)
+    fails = fails + check_i32("bridge.shape1", view.shape1, 3)
+    fails = fails + check_i32("bridge.shape2", view.shape2, 4)
+
+    src8 = image_buffer_create_rgb(2, 2)
+    buf_fill(src8.data, 64.0)
+    dst = []
+    for i in range(12):
+        dst.append(0.0)
+    nb_copy_to_nd_array(src8, dst, MEMORY_LAYOUT_CHW, 0)
+    fails = fails + check_i32("bridge.copy", int(dst[0] * 100.0 + 0.5), 25)
+    fails = fails + check_i32("bridge.copy.len", len(dst), 12)
+
+    print("smoke_volume_draw fails=" + str(fails))
+    return fails

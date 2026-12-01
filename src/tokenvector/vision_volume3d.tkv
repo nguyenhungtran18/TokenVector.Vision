@@ -1,0 +1,915 @@
+# Copyright (c) TokenVector Project. All rights reserved.
+# Licensed under the MIT License.
+#
+# TV-1001: TokenVector (`.tkv`) translation of the TokenVector.Vision
+# **Volumetric/Volume3DBuffer**, **Volumetric/Volume3DInfo** and
+# **Volumetric/Volume3DTransforms** modules.
+# Source of truth (reference implementation, 1:1 sections):
+#   Volumetric/Volume3DInfo.cs
+#     enum VolumeLayout (DHWC/CDHW/DHW)  -> VOLUME_LAYOUT_* + volume_layout_name
+#     ctor + property getters            -> vol3d_info_make / vol3d_info_* accessors
+#     Float32 / Byte / CDHW factories   -> vol3d_info_float32 / _byte / _cdhw
+#     Equals / GetHashCode / ToString   -> vol3d_info_equals / _hash / _to_string
+#   Volumetric/Volume3DBuffer.cs
+#     ctor(Volume3DInfo)                 -> vol3d_alloc
+#     (private view ctor)                -> not ported (no call sites; see notes)
+#     CreateFloat32 / CreateByte         -> vol3d_create_float32 / _byte
+#     Depth/Height/Width/Channels/...    -> vol3d_depth / _height / _width / ...
+#     BytePointer / FloatPointer         -> vol3d_is_floating_point + data lists
+#     Get/SetVoxelFloat                  -> vol3d_get / vol3d_set
+#     Get/SetVoxelByte                   -> vol3d_get_byte / vol3d_set_byte
+#     GetSlice                           -> vol3d_get_slice
+#     Fill(float) / Fill(byte)           -> vol3d_fill_float / _byte
+#     ExtractSubvolume                   -> vol3d_extract_subvolume
+#     AddRef / Dispose / ThrowIfDisposed -> vol3d_add_ref / _dispose / _throw_if_disposed
+#   Volumetric/Volume3DTransforms.cs
+#     ResampleTrilinear                  -> vol3d_resample_trilinear / _into /
+#                                           _byte / _for (dispatch alias)
+#     FilterBox3D                        -> vol3d_filter_box / _into
+#     MaxPooling3D                       -> vol3d_max_pool
+#     (inline mapping/weight math)       -> vol3d_voxel_index / _vol3d_round_even
+#
+# Fidelity notes:
+#   - C# `NativeMemory.AlignedAlloc(size, 64)` + `NativeMemory.Clear` becomes an
+#     explicit zero-filled `list[f64]` for float volumes and an explicit
+#     zero-filled `list[i32]` for byte volumes (bytes stay in their native 0-255
+#     range). Shape, bytes-per-element, row stride, slice stride and total
+#     element/byte counts are carried as scalar fields, exactly as `Volume3DInfo`
+#     computes them. TV-1001 lists carry no alignment guarantee, so the 64-byte
+#     cacheline alignment is not reproducible; `ALIGNMENT_BYTES` in `tv` records
+#     the intended value.
+#   - The C# private slice constructor (`void* rawPointer, ..., parent, offset`)
+#     has no call site in the reference source; `GetSlice` returns an ImageBuffer
+#     view instead, so that constructor is intentionally absent here.
+#   - `byte*` / `float*` pointer arithmetic on a contiguous DHWC buffer is
+#     rewritten as `vol3d_voxel_index(z, y, x, c, ...) = ((z*H*W + y*W + x)*C + c)`.
+#     The C# byte strides (`RowStrideBytes`, `SliceStrideBytes`) are equivalent to
+#     element offsets for the contiguous layouts this code handles.
+#   - `GetSlice` is a zero-copy ImageBuffer view for float volumes (the ImageBuffer
+#     shares the volume's `list[f64]` with an origin folded into `origin_y`). The
+#     byte path must materialise a `list[f64]` copy because ImageBuffer storage is
+#     always `list[f64]`; values remain the original 0-255 integers.
+#   - `Parallel.For` and AVX2/SIMD paths become sequential loops with identical
+#     arithmetic and operation order — the existing port convention. The C#
+#     scalar bodies are reproduced verbatim per element.
+#   - `float` intermediates are widened to `f64`. Writes back to a byte volume
+#     reproduce `Math.Clamp((int)MathF.Round(v), 0, 255)` with an explicit
+#     round-half-to-even helper (`_vol3d_round_even`), not a `+0.5` truncation.
+#   - `stackalloc` mapping/weight tables become local `list` values. Optional
+#     `preallocatedOutput` parameters are split into an allocating wrapper plus an
+#     explicit `_into` variant (TV-1001 has no default arguments).
+#   - `ArgumentNullException.ThrowIfNull`, `ObjectDisposedException`,
+#     `ArgumentOutOfRangeException` and pointer properties have no TV-1001
+#     equivalent; they map to `raise ValueError` / scalar accessors. `Dispose`
+#     clears the managed lists but performs no native free (there is no unmanaged
+#     pointer in the port). `long TotalBytes` is carried as `i32`.
+#
+# import lines are kept as documentation (the compiler ignores them).
+
+from tv import image_info_make, clamp_i32, clamp_f64
+from tv import PIXEL_FORMAT_GRAYSCALE8, PIXEL_FORMAT_RGB24
+from tv import PIXEL_FORMAT_FLOAT32_GRAYSCALE, PIXEL_FORMAT_FLOAT32_RGB
+
+# VolumeLayout enum (Volume3DInfo.cs)
+VOLUME_LAYOUT_DHWC = 0
+VOLUME_LAYOUT_CDHW = 1
+VOLUME_LAYOUT_DHW = 2
+
+# 1.0f / 27.0f of the C# box filter. C# computes the constant in float32; here
+# the division is performed in f64 and the product with the f64 sum is recorded.
+_VOL3D_INV27 = 0.037037037037037035
+# float.MinValue, the initial value of the C# MaxPooling3D accumulator.
+_VOL3D_F32_MIN = -3.4028234663852886e38
+
+
+def volume_layout_name(layout: "i32") -> "str":
+    if layout == VOLUME_LAYOUT_DHWC:
+        return "DHWC"
+    if layout == VOLUME_LAYOUT_CDHW:
+        return "CDHW"
+    if layout == VOLUME_LAYOUT_DHW:
+        return "DHW"
+    return "Unknown"
+
+
+# =========================================================================
+# Volume3DInfo (Volumetric/Volume3DInfo.cs)
+# =========================================================================
+
+class Volume3DInfo:
+    depth: "i32"
+    height: "i32"
+    width: "i32"
+    channels: "i32"
+    is_floating_point: "i32"
+    layout: "i32"
+
+    def __init__(self, depth: "i32", height: "i32", width: "i32", channels: "i32",
+                 is_floating_point: "i32", layout: "i32"):
+        self.depth = depth
+        self.height = height
+        self.width = width
+        self.channels = channels
+        self.is_floating_point = is_floating_point
+        self.layout = layout
+
+    # C# TotalVoxels
+    def total_voxels(self) -> "i32":
+        return self.depth * self.height * self.width
+
+    # C# TotalElements
+    def total_elements(self) -> "i32":
+        return self.depth * self.height * self.width * self.channels
+
+    # C# BytesPerElement (sizeof(float) / sizeof(byte))
+    def bytes_per_element(self) -> "i32":
+        if self.is_floating_point == 1:
+            return 4
+        return 1
+
+    # C# RowStrideBytes
+    def row_stride_bytes(self) -> "i32":
+        return self.width * self.channels * self.bytes_per_element()
+
+    # C# SliceStrideBytes
+    def slice_stride_bytes(self) -> "i32":
+        return self.height * self.row_stride_bytes()
+
+    # C# TotalBytes (long in C#, i32 here)
+    def total_bytes(self) -> "i32":
+        return self.total_elements() * self.bytes_per_element()
+
+    # C# ToString; the F2 MB suffix is concatenated at full precision because
+    # TV-1001 has no format-specifier in this context.
+    def to_string(self) -> "str":
+        s = "Volume3DInfo("
+        s = s + str(self.depth)
+        s = s + "x"
+        s = s + str(self.height)
+        s = s + "x"
+        s = s + str(self.width)
+        s = s + "x"
+        s = s + str(self.channels)
+        s = s + ", Float="
+        s = s + str(self.is_floating_point)
+        s = s + ", Layout="
+        s = s + volume_layout_name(self.layout)
+        s = s + ", Size="
+        s = s + str(float(self.total_bytes()) / (1024.0 * 1024.0))
+        s = s + "MB)"
+        return s
+
+
+# C# Volume3DInfo ctor, with its four positive-dimension checks.
+def vol3d_info_make(depth: "i32", height: "i32", width: "i32", channels: "i32",
+                    is_floating_point: "i32", layout: "i32") -> "Volume3DInfo":
+    if depth <= 0:
+        raise ValueError("Depth must be positive.")
+    if height <= 0:
+        raise ValueError("Height must be positive.")
+    if width <= 0:
+        raise ValueError("Width must be positive.")
+    if channels <= 0:
+        raise ValueError("Channels must be positive.")
+    return Volume3DInfo(depth, height, width, channels, is_floating_point, layout)
+
+
+# C# Volume3DInfo.Float32 / Byte / CDHW factories. TV-1001 has no default
+# parameters, so channels and layout must always be passed explicitly.
+def vol3d_info_float32(depth: "i32", height: "i32", width: "i32", channels: "i32",
+                       layout: "i32") -> "Volume3DInfo":
+    return vol3d_info_make(depth, height, width, channels, 1, layout)
+
+
+def vol3d_info_byte(depth: "i32", height: "i32", width: "i32", channels: "i32",
+                    layout: "i32") -> "Volume3DInfo":
+    return vol3d_info_make(depth, height, width, channels, 0, layout)
+
+
+def vol3d_info_cdhw(channels: "i32", depth: "i32", height: "i32", width: "i32") -> "Volume3DInfo":
+    return vol3d_info_make(depth, height, width, channels, 1, VOLUME_LAYOUT_CDHW)
+
+
+def vol3d_info_total_voxels(info: "Volume3DInfo") -> "i32":
+    return info.total_voxels()
+
+
+def vol3d_info_total_elements(info: "Volume3DInfo") -> "i32":
+    return info.total_elements()
+
+
+def vol3d_info_bytes_per_element(info: "Volume3DInfo") -> "i32":
+    return info.bytes_per_element()
+
+
+def vol3d_info_row_stride_bytes(info: "Volume3DInfo") -> "i32":
+    return info.row_stride_bytes()
+
+
+def vol3d_info_slice_stride_bytes(info: "Volume3DInfo") -> "i32":
+    return info.slice_stride_bytes()
+
+
+def vol3d_info_total_bytes(info: "Volume3DInfo") -> "i32":
+    return info.total_bytes()
+
+
+# C# Equals(Volume3DInfo other)
+def vol3d_info_equals(a: "Volume3DInfo", b: "Volume3DInfo") -> "i32":
+    if a.depth != b.depth:
+        return 0
+    if a.height != b.height:
+        return 0
+    if a.width != b.width:
+        return 0
+    if a.channels != b.channels:
+        return 0
+    if a.is_floating_point != b.is_floating_point:
+        return 0
+    if a.layout != b.layout:
+        return 0
+    return 1
+
+
+# C# GetHashCode: HashCode.Combine over the same field order.
+def vol3d_info_hash(info: "Volume3DInfo") -> "i32":
+    acc = 17
+    acc = acc * 31 + info.depth
+    acc = acc * 31 + info.height
+    acc = acc * 31 + info.width
+    acc = acc * 31 + info.channels
+    acc = acc * 31 + info.is_floating_point
+    acc = acc * 31 + info.layout
+    return acc
+
+
+def vol3d_info_to_string(info: "Volume3DInfo") -> "str":
+    return info.to_string()
+
+
+# =========================================================================
+# Volume3DBuffer (Volumetric/Volume3DBuffer.cs)
+# =========================================================================
+
+class Volume3DBuffer:
+    depth: "i32"
+    height: "i32"
+    width: "i32"
+    channels: "i32"
+    is_floating_point: "i32"
+    layout: "i32"
+    bytes_per_element: "i32"
+    row_stride_bytes: "i32"
+    slice_stride_bytes: "i32"
+    total_elements: "i32"
+    total_bytes: "i32"
+    is_owner: "i32"
+    byte_offset: "i32"
+    ref_count: "i32"
+    is_disposed: "i32"
+    data_f: "list[f64]"
+    data_b: "list[i32]"
+
+    def __init__(self, depth: "i32", height: "i32", width: "i32", channels: "i32",
+                 is_floating_point: "i32", layout: "i32"):
+        self.depth = depth
+        self.height = height
+        self.width = width
+        self.channels = channels
+        self.is_floating_point = is_floating_point
+        self.layout = layout
+        self.bytes_per_element = 4
+        if is_floating_point == 0:
+            self.bytes_per_element = 1
+        self.row_stride_bytes = width * channels * self.bytes_per_element
+        self.slice_stride_bytes = height * self.row_stride_bytes
+        self.total_elements = depth * height * width * channels
+        self.total_bytes = self.total_elements * self.bytes_per_element
+        self.is_owner = 1
+        self.byte_offset = 0
+        self.ref_count = 1
+        self.is_disposed = 0
+        self.data_f = []
+        self.data_b = []
+
+
+# Shared linear index: C# ((long)z * H * W + y * W + x) * C + c.
+def vol3d_voxel_index(height: "i32", width: "i32", channels: "i32",
+                      z: "i32", y: "i32", x: "i32", c: "i32") -> "i32":
+    return ((z * height * width + y * width + x) * channels) + c
+
+
+def vol3d_throw_if_disposed(buf: "Volume3DBuffer") -> "i32":
+    if buf.is_disposed == 1:
+        raise ValueError("Volume3DBuffer has been disposed.")
+    return 0
+
+
+# C# ctor(Volume3DInfo): AlignedAlloc + NativeMemory.Clear.
+def vol3d_alloc(info: "Volume3DInfo") -> "Volume3DBuffer":
+    buf = Volume3DBuffer(info.depth, info.height, info.width, info.channels,
+                         info.is_floating_point, info.layout)
+    if buf.is_floating_point == 1:
+        for i in range(buf.total_elements):
+            buf.data_f.append(0.0)
+    else:
+        for i in range(buf.total_elements):
+            buf.data_b.append(0)
+    return buf
+
+
+# C# CreateFloat32 / CreateByte (default channels made explicit).
+def vol3d_create_float32(depth: "i32", height: "i32", width: "i32", channels: "i32") -> "Volume3DBuffer":
+    return vol3d_alloc(vol3d_info_float32(depth, height, width, channels, VOLUME_LAYOUT_DHWC))
+
+
+def vol3d_create_byte(depth: "i32", height: "i32", width: "i32", channels: "i32") -> "Volume3DBuffer":
+    return vol3d_alloc(vol3d_info_byte(depth, height, width, channels, VOLUME_LAYOUT_DHWC))
+
+
+# C# Info/Depth/Height/Width/Channels/IsFloatingPoint/Layout/TotalBytes getters.
+def vol3d_info(buf: "Volume3DBuffer") -> "Volume3DInfo":
+    return vol3d_info_make(buf.depth, buf.height, buf.width, buf.channels,
+                           buf.is_floating_point, buf.layout)
+
+
+def vol3d_depth(buf: "Volume3DBuffer") -> "i32":
+    return buf.depth
+
+
+def vol3d_height(buf: "Volume3DBuffer") -> "i32":
+    return buf.height
+
+
+def vol3d_width(buf: "Volume3DBuffer") -> "i32":
+    return buf.width
+
+
+def vol3d_channels(buf: "Volume3DBuffer") -> "i32":
+    return buf.channels
+
+
+def vol3d_is_floating_point(buf: "Volume3DBuffer") -> "i32":
+    return buf.is_floating_point
+
+
+def vol3d_layout(buf: "Volume3DBuffer") -> "i32":
+    return buf.layout
+
+
+def vol3d_total_bytes(buf: "Volume3DBuffer") -> "i32":
+    return buf.total_bytes
+
+
+# C# FloatPointer check: "Buffer is not formatted as floating-point."
+def vol3d_require_float(buf: "Volume3DBuffer") -> "i32":
+    vol3d_throw_if_disposed(buf)
+    if buf.is_floating_point != 1:
+        raise ValueError("Buffer is not formatted as floating-point.")
+    return 0
+
+
+# C# GetVoxelFloat / SetVoxelFloat.
+def vol3d_get(buf: "Volume3DBuffer", z: "i32", y: "i32", x: "i32", c: "i32") -> "f64":
+    vol3d_require_float(buf)
+    index = vol3d_voxel_index(buf.height, buf.width, buf.channels, z, y, x, c)
+    return buf.data_f[index]
+
+
+def vol3d_set(buf: "Volume3DBuffer", z: "i32", y: "i32", x: "i32", c: "i32", value: "f64") -> "i32":
+    vol3d_require_float(buf)
+    index = vol3d_voxel_index(buf.height, buf.width, buf.channels, z, y, x, c)
+    buf.data_f[index] = value
+    return 0
+
+
+# C# GetVoxelByte / SetVoxelByte.
+def vol3d_get_byte(buf: "Volume3DBuffer", z: "i32", y: "i32", x: "i32", c: "i32") -> "i32":
+    vol3d_throw_if_disposed(buf)
+    index = vol3d_voxel_index(buf.height, buf.width, buf.channels, z, y, x, c)
+    return buf.data_b[index]
+
+
+def vol3d_set_byte(buf: "Volume3DBuffer", z: "i32", y: "i32", x: "i32", c: "i32", value: "i32") -> "i32":
+    vol3d_throw_if_disposed(buf)
+    index = vol3d_voxel_index(buf.height, buf.width, buf.channels, z, y, x, c)
+    buf.data_b[index] = value
+    return 0
+
+
+# Functional storage surface, mirroring `buf_get` / `buf_set` of `tv`.
+def vol3d_data_get(data: "list[f64]", height: "i32", width: "i32", channels: "i32",
+                   z: "i32", y: "i32", x: "i32", c: "i32") -> "f64":
+    return data[vol3d_voxel_index(height, width, channels, z, y, x, c)]
+
+
+def vol3d_data_set(data: "list[f64]", height: "i32", width: "i32", channels: "i32",
+                   z: "i32", y: "i32", x: "i32", c: "i32", value: "f64") -> "i32":
+    data[vol3d_voxel_index(height, width, channels, z, y, x, c)] = value
+    return 0
+
+
+# C# GetSlice(z): a 2D ImageBuffer view of one depth plane.
+def vol3d_get_slice(buf: "Volume3DBuffer", z: "i32") -> "ImageBuffer":
+    vol3d_throw_if_disposed(buf)
+    if z < 0 or z >= buf.depth:
+        raise ValueError("Depth index out of range.")
+
+    pixel_format = PIXEL_FORMAT_FLOAT32_GRAYSCALE
+    if buf.is_floating_point == 1:
+        if buf.channels != 1:
+            pixel_format = PIXEL_FORMAT_FLOAT32_RGB
+    else:
+        pixel_format = PIXEL_FORMAT_GRAYSCALE8
+        if buf.channels != 1:
+            pixel_format = PIXEL_FORMAT_RGB24
+
+    slice_info = image_info_make(buf.width, buf.height, buf.channels, pixel_format,
+                                 buf.row_stride_bytes, VOLUME_LAYOUT_DHWC)
+    # origin_y folds the depth offset: (z*H + y)*W*C + x*C + c == C# slice pointer.
+    slice_view = ImageBuffer(slice_info.width, slice_info.height, slice_info.channels,
+                             slice_info.format, slice_info.layout, 0, z * slice_info.height,
+                             buf.width * buf.channels, 0, 1, 0,
+                             buf.row_stride_bytes, buf.is_floating_point)
+    if buf.is_floating_point == 1:
+        slice_view.data = buf.data_f
+    else:
+        for i in range(buf.total_elements):
+            slice_view.data.append(float(buf.data_b[i]))
+    return slice_view
+
+
+# C# Fill(float) / Fill(byte).
+def vol3d_fill_float(buf: "Volume3DBuffer", value: "f64") -> "i32":
+    vol3d_require_float(buf)
+    for i in range(buf.total_elements):
+        buf.data_f[i] = value
+    return 0
+
+
+def vol3d_fill_byte(buf: "Volume3DBuffer", value: "i32") -> "i32":
+    vol3d_throw_if_disposed(buf)
+    for i in range(buf.total_elements):
+        buf.data_b[i] = value
+    return 0
+
+
+# C# ExtractSubvolume: a new owning volume, row-by-row copy of the ROI.
+def vol3d_extract_subvolume(buf: "Volume3DBuffer", start_z: "i32", start_y: "i32",
+                            start_x: "i32", depth: "i32", height: "i32",
+                            width: "i32") -> "Volume3DBuffer":
+    vol3d_throw_if_disposed(buf)
+    if start_z < 0 or start_y < 0 or start_x < 0:
+        raise ValueError("Subvolume bounds exceed source volume dimensions.")
+    if start_z + depth > buf.depth:
+        raise ValueError("Subvolume bounds exceed source volume dimensions.")
+    if start_y + height > buf.height:
+        raise ValueError("Subvolume bounds exceed source volume dimensions.")
+    if start_x + width > buf.width:
+        raise ValueError("Subvolume bounds exceed source volume dimensions.")
+
+    sub_info = vol3d_info_make(depth, height, width, buf.channels,
+                               buf.is_floating_point, buf.layout)
+    sub = vol3d_alloc(sub_info)
+    row_copy_elems = width * buf.channels
+
+    for z in range(depth):
+        src_z = start_z + z
+        src_slice_offset = src_z * buf.height * buf.width * buf.channels
+        dst_slice_offset = z * height * width * buf.channels
+        for y in range(height):
+            src_y = start_y + y
+            src_offset = src_slice_offset + (src_y * buf.width * buf.channels) + (start_x * buf.channels)
+            dst_offset = dst_slice_offset + (y * width * buf.channels)
+            for i in range(row_copy_elems):
+                if buf.is_floating_point == 1:
+                    sub.data_f[dst_offset + i] = buf.data_f[src_offset + i]
+                else:
+                    sub.data_b[dst_offset + i] = buf.data_b[src_offset + i]
+    return sub
+
+
+# C# AddRef / Dispose. No unmanaged pointer exists in the port, so Dispose only
+# marks the buffer and releases the managed storage when the last ref goes away.
+def vol3d_add_ref(buf: "Volume3DBuffer") -> "i32":
+    vol3d_throw_if_disposed(buf)
+    buf.ref_count = buf.ref_count + 1
+    return 0
+
+
+def vol3d_dispose(buf: "Volume3DBuffer") -> "i32":
+    if buf.is_disposed == 1:
+        return 0
+    buf.is_disposed = 1
+    buf.ref_count = buf.ref_count - 1
+    if buf.ref_count <= 0 and buf.is_owner == 1:
+        buf.data_f = []
+        buf.data_b = []
+    return 0
+
+
+def vol3d_is_disposed(buf: "Volume3DBuffer") -> "i32":
+    return buf.is_disposed
+
+
+# =========================================================================
+# Volume3DTransforms (Volumetric/Volume3DTransforms.cs)
+# =========================================================================
+
+# MathF.Round uses banker's rounding (round to even at an exact .5). It is
+# reproduced explicitly so the byte write-back path is bit-faithful.
+def _vol3d_round_even(v: "f64") -> "f64":
+    lo = floor(v)
+    frac = v - lo
+    if frac > 0.5:
+        return lo + 1.0
+    if frac < 0.5:
+        return lo
+    half = lo / 2.0
+    if half == floor(half):
+        return lo
+    return lo + 1.0
+
+
+def _vol3d_byte_from_float(v: "f64") -> "i32":
+    return clamp_i32(int(_vol3d_round_even(v)), 0, 255)
+
+
+# C# ResampleTrilinear(input, targetDepth, targetHeight, targetWidth,
+#                      preallocatedOutput = null). The optional output is the
+#                      explicit `_into` variant below.
+def vol3d_resample_trilinear(input: "Volume3DBuffer", target_depth: "i32",
+                             target_height: "i32", target_width: "i32") -> "Volume3DBuffer":
+    vol3d_throw_if_disposed(input)
+    out_info = vol3d_info_make(target_depth, target_height, target_width,
+                               input.channels, input.is_floating_point, input.layout)
+    target = vol3d_alloc(out_info)
+    if input.is_floating_point == 1:
+        return vol3d_resample_trilinear_into(input, target_depth, target_height, target_width, target)
+    return vol3d_resample_trilinear_byte(input, target_depth, target_height, target_width, target)
+
+
+# C# ResampleTrilinear body. Parallel.For -> sequential z loop; stackalloc
+# mapping tables -> local lists. Float32 arithmetic is widened to f64, with the
+# same operation order as the C# expression tree (including az computed from
+# the CLAMPED z0).
+def vol3d_resample_trilinear_into(input: "Volume3DBuffer", target_depth: "i32",
+                                  target_height: "i32", target_width: "i32",
+                                  target: "Volume3DBuffer") -> "Volume3DBuffer":
+    vol3d_throw_if_disposed(input)
+    if input.is_floating_point != 1:
+        raise ValueError("Buffer is not formatted as floating-point.")
+    if target_depth <= 0:
+        raise ValueError("Depth must be positive.")
+    if target_height <= 0:
+        raise ValueError("Height must be positive.")
+    if target_width <= 0:
+        raise ValueError("Width must be positive.")
+    vol3d_throw_if_disposed(target)
+
+    src_d = input.depth
+    src_h = input.height
+    src_w = input.width
+    channels = input.channels
+
+    scale_z = float(src_d) / float(target_depth)
+    scale_y = float(src_h) / float(target_height)
+    scale_x = float(src_w) / float(target_width)
+
+    # Precomputed X mapping tables (C# x0Table/x1Table/axTable).
+    x0_table = []
+    x1_table = []
+    ax_table = []
+    for x in range(target_width):
+        src_x = (float(x) + 0.5) * scale_x - 0.5
+        x0 = int(floor(src_x))
+        x1 = x0 + 1
+        ax = src_x - float(x0)
+        x0_table.append(clamp_i32(x0, 0, src_w - 1) * channels)
+        x1_table.append(clamp_i32(x1, 0, src_w - 1) * channels)
+        ax_table.append(ax)
+
+    # Precomputed Y mapping tables (C# y0Table/y1Table/ayTable).
+    y0_table = []
+    y1_table = []
+    ay_table = []
+    for y in range(target_height):
+        src_y = (float(y) + 0.5) * scale_y - 0.5
+        y0 = int(floor(src_y))
+        y1 = y0 + 1
+        ay = src_y - float(y0)
+        y0_table.append(clamp_i32(y0, 0, src_h - 1))
+        y1_table.append(clamp_i32(y1, 0, src_h - 1))
+        ay_table.append(ay)
+
+    src_slice_stride = src_h * src_w * channels
+    src_row_stride = src_w * channels
+    dst_slice_stride = target_height * target_width * channels
+    dst_row_stride = target_width * channels
+
+    # 2026-11-29: hoist the backing List references into locals. Before this,
+    # `input.data_f[...]` emitted `ldarg + ldfld` on every one of the 8 source
+    # reads + 1 write per voxel (~9 ldfld/voxel = 9.4M for a 1M voxel volume).
+    src_data = input.data_f
+    dst_data = target.data_f
+
+    for z in range(target_depth):
+        src_z = (float(z) + 0.5) * scale_z - 0.5
+        z0 = clamp_i32(int(floor(src_z)), 0, src_d - 1)
+        z1 = clamp_i32(z0 + 1, 0, src_d - 1)
+        az = src_z - float(z0)
+        az0 = 1.0 - az
+
+        src_slice0 = z0 * src_slice_stride
+        src_slice1 = z1 * src_slice_stride
+        dst_slice = z * dst_slice_stride
+
+        for y in range(target_height):
+            sy0 = y0_table[y]
+            sy1 = y1_table[y]
+            ay = ay_table[y]
+            ay0 = 1.0 - ay
+
+            s0_r0 = src_slice0 + (sy0 * src_row_stride)
+            s0_r1 = src_slice0 + (sy1 * src_row_stride)
+            s1_r0 = src_slice1 + (sy0 * src_row_stride)
+            s1_r1 = src_slice1 + (sy1 * src_row_stride)
+            dst_row = dst_slice + (y * dst_row_stride)
+
+            w00_z0 = az0 * ay0
+            w01_z0 = az0 * ay
+            w00_z1 = az * ay0
+            w01_z1 = az * ay
+
+            for x in range(target_width):
+                sx0 = x0_table[x]
+                sx1 = x1_table[x]
+                ax = ax_table[x]
+                ax0 = 1.0 - ax
+
+                w000 = w00_z0 * ax0
+                w001 = w00_z0 * ax
+                w010 = w01_z0 * ax0
+                w011 = w01_z0 * ax
+                w100 = w00_z1 * ax0
+                w101 = w00_z1 * ax
+                w110 = w01_z1 * ax0
+                w111 = w01_z1 * ax
+
+                if channels == 1:
+                    # Fast path for the dominant 1-channel volume case: no
+                    # channel loop, no `+ c` arithmetic, one write.
+                    v = ((src_data[s0_r0 + sx0] * w000) + (src_data[s0_r0 + sx1] * w001)
+                         + (src_data[s0_r1 + sx0] * w010) + (src_data[s0_r1 + sx1] * w011)
+                         + (src_data[s1_r0 + sx0] * w100) + (src_data[s1_r0 + sx1] * w101)
+                         + (src_data[s1_r1 + sx0] * w110) + (src_data[s1_r1 + sx1] * w111))
+                    dst_data[dst_row + x] = v
+                else:
+                    for c in range(channels):
+                        v = ((src_data[s0_r0 + sx0 + c] * w000) + (src_data[s0_r0 + sx1 + c] * w001)
+                             + (src_data[s0_r1 + sx0 + c] * w010) + (src_data[s0_r1 + sx1 + c] * w011)
+                             + (src_data[s1_r0 + sx0 + c] * w100) + (src_data[s1_r0 + sx1 + c] * w101)
+                             + (src_data[s1_r1 + sx0 + c] * w110) + (src_data[s1_r1 + sx1 + c] * w111))
+                        dst_data[dst_row + (x * channels) + c] = v
+    return target
+
+
+# The byte branch of ResampleTrilinear. Kept separate because TV-1001 type
+# annotations bind a list to one element type; the C# `if (IsFloatingPoint)`
+# branch is selected by the caller (see vol3d_resample_trilinear_byte).
+def vol3d_resample_trilinear_byte(input: "Volume3DBuffer", target_depth: "i32",
+                                  target_height: "i32", target_width: "i32",
+                                  target: "Volume3DBuffer") -> "Volume3DBuffer":
+    vol3d_throw_if_disposed(input)
+    if input.is_floating_point != 0:
+        raise ValueError("Buffer is not formatted as 8-bit.")
+    src_b = input.data_b
+    dst_b = target.data_b
+    if target_depth <= 0:
+        raise ValueError("Depth must be positive.")
+    if target_height <= 0:
+        raise ValueError("Height must be positive.")
+    if target_width <= 0:
+        raise ValueError("Width must be positive.")
+    vol3d_throw_if_disposed(target)
+
+    src_d = input.depth
+    src_h = input.height
+    src_w = input.width
+    channels = input.channels
+
+    scale_z = float(src_d) / float(target_depth)
+    scale_y = float(src_h) / float(target_height)
+    scale_x = float(src_w) / float(target_width)
+
+    x0_table = []
+    x1_table = []
+    ax_table = []
+    for x in range(target_width):
+        src_x = (float(x) + 0.5) * scale_x - 0.5
+        x0 = int(floor(src_x))
+        x1 = x0 + 1
+        ax = src_x - float(x0)
+        x0_table.append(clamp_i32(x0, 0, src_w - 1) * channels)
+        x1_table.append(clamp_i32(x1, 0, src_w - 1) * channels)
+        ax_table.append(ax)
+
+    y0_table = []
+    y1_table = []
+    ay_table = []
+    for y in range(target_height):
+        src_y = (float(y) + 0.5) * scale_y - 0.5
+        y0 = int(floor(src_y))
+        y1 = y0 + 1
+        ay = src_y - float(y0)
+        y0_table.append(clamp_i32(y0, 0, src_h - 1))
+        y1_table.append(clamp_i32(y1, 0, src_h - 1))
+        ay_table.append(ay)
+
+    src_slice_stride = src_h * src_w * channels
+    src_row_stride = src_w * channels
+    dst_slice_stride = target_height * target_width * channels
+    dst_row_stride = target_width * channels
+
+    # 2026-11-29: hoist the backing List references into locals. Before this,
+    # `input.data_f[...]` emitted `ldarg + ldfld` on every one of the 8 source
+    # reads + 1 write per voxel (~9 ldfld/voxel = 9.4M for a 1M voxel volume).
+    src_data = input.data_f
+    dst_data = target.data_f
+
+    for z in range(target_depth):
+        src_z = (float(z) + 0.5) * scale_z - 0.5
+        z0 = clamp_i32(int(floor(src_z)), 0, src_d - 1)
+        z1 = clamp_i32(z0 + 1, 0, src_d - 1)
+        az = src_z - float(z0)
+        az0 = 1.0 - az
+
+        src_slice0 = z0 * src_slice_stride
+        src_slice1 = z1 * src_slice_stride
+        dst_slice = z * dst_slice_stride
+
+        for y in range(target_height):
+            sy0 = y0_table[y]
+            sy1 = y1_table[y]
+            ay = ay_table[y]
+            ay0 = 1.0 - ay
+
+            s0_r0 = src_slice0 + (sy0 * src_row_stride)
+            s0_r1 = src_slice0 + (sy1 * src_row_stride)
+            s1_r0 = src_slice1 + (sy0 * src_row_stride)
+            s1_r1 = src_slice1 + (sy1 * src_row_stride)
+            dst_row = dst_slice + (y * dst_row_stride)
+
+            w00_z0 = az0 * ay0
+            w01_z0 = az0 * ay
+            w00_z1 = az * ay0
+            w01_z1 = az * ay
+
+            for x in range(target_width):
+                sx0 = x0_table[x]
+                sx1 = x1_table[x]
+                ax = ax_table[x]
+                ax0 = 1.0 - ax
+
+                w000 = w00_z0 * ax0
+                w001 = w00_z0 * ax
+                w010 = w01_z0 * ax0
+                w011 = w01_z0 * ax
+                w100 = w00_z1 * ax0
+                w101 = w00_z1 * ax
+                w110 = w01_z1 * ax0
+                w111 = w01_z1 * ax
+
+                for c in range(channels):
+                    v = ((float(src_b[s0_r0 + sx0 + c]) * w000) + (float(src_b[s0_r0 + sx1 + c]) * w001)
+                         + (float(src_b[s0_r1 + sx0 + c]) * w010) + (float(src_b[s0_r1 + sx1 + c]) * w011)
+                         + (float(src_b[s1_r0 + sx0 + c]) * w100) + (float(src_b[s1_r0 + sx1 + c]) * w101)
+                         + (float(src_b[s1_r1 + sx0 + c]) * w110) + (float(src_b[s1_r1 + sx1 + c]) * w111))
+                    dst_b[dst_row + (x * channels) + c] = _vol3d_byte_from_float(v)
+    return target
+
+
+# Alias retained for callers that prefer the explicit dispatch spelling.
+def vol3d_resample_trilinear_for(input: "Volume3DBuffer", target_depth: "i32",
+                                 target_height: "i32", target_width: "i32") -> "Volume3DBuffer":
+    return vol3d_resample_trilinear(input, target_depth, target_height, target_width)
+
+
+# C# FilterBox3D(input, preallocatedOutput = null). 3x3x3 smoothing over the
+# interior voxels only; Parallel.For -> sequential loops.
+def vol3d_filter_box(input: "Volume3DBuffer") -> "Volume3DBuffer":
+    vol3d_throw_if_disposed(input)
+    d = input.depth
+    h = input.height
+    w = input.width
+    channels = input.channels
+    target = vol3d_alloc(vol3d_info_make(d, h, w, channels,
+                                         input.is_floating_point, input.layout))
+
+    if input.is_floating_point == 1:
+        for z in range(1, d - 1):
+            for y in range(1, h - 1):
+                for x in range(1, w - 1):
+                    for c in range(channels):
+                        total = 0.0
+                        for dz in range(-1, 2):
+                            for dy in range(-1, 2):
+                                for dx in range(-1, 2):
+                                    idx = vol3d_voxel_index(h, w, channels,
+                                                            z + dz, y + dy, x + dx, c)
+                                    total = total + input.data_f[idx]
+                        out_idx = vol3d_voxel_index(h, w, channels, z, y, x, c)
+                        target.data_f[out_idx] = total * _VOL3D_INV27
+    else:
+        for z in range(1, d - 1):
+            for y in range(1, h - 1):
+                for x in range(1, w - 1):
+                    for c in range(channels):
+                        total = 0
+                        for dz in range(-1, 2):
+                            for dy in range(-1, 2):
+                                for dx in range(-1, 2):
+                                    idx = vol3d_voxel_index(h, w, channels,
+                                                            z + dz, y + dy, x + dx, c)
+                                    total = total + input.data_b[idx]
+                        out_idx = vol3d_voxel_index(h, w, channels, z, y, x, c)
+                        target.data_b[out_idx] = _vol3d_byte_from_float(float(total) * _VOL3D_INV27)
+    return target
+
+
+# C# FilterBox3D with a caller-provided output (the C# preallocatedOutput path).
+def vol3d_filter_box_into(input: "Volume3DBuffer", target: "Volume3DBuffer") -> "Volume3DBuffer":
+    vol3d_throw_if_disposed(input)
+    vol3d_throw_if_disposed(target)
+    d = input.depth
+    h = input.height
+    w = input.width
+    channels = input.channels
+
+    if input.is_floating_point == 1:
+        for z in range(1, d - 1):
+            for y in range(1, h - 1):
+                for x in range(1, w - 1):
+                    for c in range(channels):
+                        total = 0.0
+                        for dz in range(-1, 2):
+                            for dy in range(-1, 2):
+                                for dx in range(-1, 2):
+                                    idx = vol3d_voxel_index(h, w, channels,
+                                                            z + dz, y + dy, x + dx, c)
+                                    total = total + input.data_f[idx]
+                        out_idx = vol3d_voxel_index(h, w, channels, z, y, x, c)
+                        target.data_f[out_idx] = total * _VOL3D_INV27
+    else:
+        for z in range(1, d - 1):
+            for y in range(1, h - 1):
+                for x in range(1, w - 1):
+                    for c in range(channels):
+                        total = 0
+                        for dz in range(-1, 2):
+                            for dy in range(-1, 2):
+                                for dx in range(-1, 2):
+                                    idx = vol3d_voxel_index(h, w, channels,
+                                                            z + dz, y + dy, x + dx, c)
+                                    total = total + input.data_b[idx]
+                        out_idx = vol3d_voxel_index(h, w, channels, z, y, x, c)
+                        target.data_b[out_idx] = _vol3d_byte_from_float(float(total) * _VOL3D_INV27)
+    return target
+
+
+# C# MaxPooling3D: 2x2x2 stride-2 max pooling. The C# reference only has a
+# float branch, so a byte input yields a zero-filled byte volume exactly as the
+# C# code does (the target is allocated but never written).
+def vol3d_max_pool(input: "Volume3DBuffer") -> "Volume3DBuffer":
+    vol3d_throw_if_disposed(input)
+    out_d = input.depth // 2
+    out_h = input.height // 2
+    out_w = input.width // 2
+    channels = input.channels
+
+    out_info = vol3d_info_make(out_d, out_h, out_w, channels,
+                               input.is_floating_point, input.layout)
+    target = vol3d_alloc(out_info)
+
+    if input.is_floating_point == 1:
+        in_h = input.height
+        in_w = input.width
+        for z in range(out_d):
+            in_z = z * 2
+            for y in range(out_h):
+                in_y = y * 2
+                for x in range(out_w):
+                    in_x = x * 2
+                    for c in range(channels):
+                        max_val = _VOL3D_F32_MIN
+                        for dz in range(2):
+                            for dy in range(2):
+                                for dx in range(2):
+                                    idx = vol3d_voxel_index(in_h, in_w, channels,
+                                                            in_z + dz, in_y + dy, in_x + dx, c)
+                                    v = input.data_f[idx]
+                                    if v > max_val:
+                                        max_val = v
+                        out_idx = vol3d_voxel_index(out_h, out_w, channels, z, y, x, c)
+                        target.data_f[out_idx] = max_val
+    return target

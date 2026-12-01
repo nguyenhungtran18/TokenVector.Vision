@@ -1,0 +1,153 @@
+# Copyright (c) TokenVector Project. All rights reserved.
+# Licensed under the MIT License.
+#
+# TV-1001: TokenVector (`.tkv`) translation of the TokenVector.Vision
+# **Transforms/NormalizeTransform** module.
+# Source of truth (reference implementation, 1:1 sections):
+#   Transforms/NormalizeTransform (sealed class NormalizeTransform
+#                                  : IVisionTransform)
+#     ImageNet                -> IMAGENET_MEAN / IMAGENET_STD constants
+#     ctor(mean, std)         -> normalize_validate (length + zero checks)
+#     GetOutputInfo           -> normalize_output_info
+#     Apply                   -> normalize_apply
+#
+# Fidelity notes:
+#   - `NormalizeTransform` is a class only to hold `mean`, `std` and `invStd`.
+#     TV-1001 cannot pass a `list` through a record constructor (record ctor
+#     parameters are scalar/object only) and a class cannot cross a module
+#     boundary, so the state becomes explicit parameters. `mean`, `std` and
+#     `inv_std` are computed once by `normalize_inv_std` and passed in, exactly
+#     as the C# constructor precomputes `_invStd`.
+#   - AVX2 path -> sequential loop, the TV-1001 fidelity convention: the
+#     arithmetic and the operation order are identical, the 8-wide vector body
+#     is not reproduced. The scalar tail loop in the C# code is what runs here
+#     for every element, and it is the same expression.
+#   - `(byte)Math.Clamp(...)`, `sizeof(float)`, `DivideByZeroException` ->
+#     `raise ValueError` (TV-1001 exposes no dedicated divide-by-zero type).
+#   - The C# `c % _mean.Length` channel wrap is preserved: it lets a 1-channel
+#     mean/std serve a 3-channel image.
+
+from tv import image_info_make, image_buffer_create, image_buffer_info
+from tv import buf_plane_base, buf_get, buf_set
+
+_LAYOUT_HWC = 0
+_LAYOUT_CHW = 1
+_PIX_FLOAT32_PLANAR = 12
+_PIX_FLOAT32_RGB = 11
+
+
+# Default ImageNet normalization:
+#   Mean = [0.485, 0.456, 0.406], Std = [0.229, 0.224, 0.225]
+def imagenet_mean() -> "list[f64]":
+    return [0.485, 0.456, 0.406]
+
+def imagenet_std() -> "list[f64]":
+    return [0.229, 0.224, 0.225]
+
+
+# C# ctor validation: identical length, and no zero standard deviation.
+# Returns 1/0 rather than raising so callers can reuse it as a precondition.
+def normalize_validate(mean: "list[f64]", std: "list[f64]") -> "i32":
+    if len(mean) != len(std):
+        raise ValueError("Mean and Std arrays must have identical length.")
+    for i in range(len(std)):
+        if std[i] == 0.0:
+            raise ValueError("Std value for channel " + str(i) + " cannot be zero.")
+    return 1
+
+# C# `_invStd[i] = 1.0f / std[i]`, computed once in the constructor.
+def normalize_inv_std(std: "list[f64]") -> "list[f64]":
+    out = []
+    for i in range(len(std)):
+        out.append(1.0 / std[i])
+    return out
+
+
+def normalize_output_info(input_info: "ImageInfo") -> "ImageInfo":
+    fmt = _PIX_FLOAT32_RGB
+    if input_info.layout == _LAYOUT_CHW:
+        fmt = _PIX_FLOAT32_PLANAR
+    return image_info_make(input_info.width, input_info.height, input_info.channels,
+                           fmt, 0, input_info.layout)
+
+
+# Planar CHW normalization: each channel plane is contiguous.
+def normalize_apply_chw(input: "ImageBuffer", mean: "list[f64]", inv_std: "list[f64]") -> "ImageBuffer":
+    out_info = normalize_output_info(image_buffer_info(input))
+    target = image_buffer_create(out_info.width, out_info.height, out_info.channels,
+                                 out_info.format, out_info.layout)
+    channels = input.channels
+    total_pixels = input.width * input.height
+    len_mean = len(mean)
+    len_inv = len(inv_std)
+
+    for c in range(channels):
+        m = mean[c % len_mean]
+        inv_s = inv_std[c % len_inv]
+        src_base = buf_plane_base(input.stride_elems, input.origin_x, input.origin_y,
+                                  input.width, input.height, c)
+        dst_base = buf_plane_base(target.stride_elems, target.origin_x, target.origin_y,
+                                  target.width, target.height, c)
+        for i in range(total_pixels):
+            v = input.data[src_base + i]
+            target.data[dst_base + i] = (v - m) * inv_s
+    return target
+
+
+# Interleaved HWC normalization over an already-float buffer.
+def normalize_apply_hwc_float(input: "ImageBuffer", mean: "list[f64]", inv_std: "list[f64]") -> "ImageBuffer":
+    out_info = normalize_output_info(image_buffer_info(input))
+    target = image_buffer_create(out_info.width, out_info.height, out_info.channels,
+                                 out_info.format, out_info.layout)
+    channels = input.channels
+    len_mean = len(mean)
+    len_inv = len(inv_std)
+
+    for y in range(input.height):
+        for x in range(input.width):
+            for c in range(channels):
+                v = buf_get(input.data, input.stride_elems, input.origin_x, input.origin_y,
+                            input.channels, x, y, c)
+                r = (v - mean[c % len_mean]) * inv_std[c % len_inv]
+                buf_set(target.data, target.stride_elems, target.origin_x, target.origin_y,
+                        target.channels, x, y, c, r)
+    return target
+
+
+# Interleaved HWC normalization from an 8-bit buffer; the C# code scales by
+# 1/255 before applying mean/std.
+def normalize_apply_hwc_byte(input: "ImageBuffer", mean: "list[f64]", inv_std: "list[f64]") -> "ImageBuffer":
+    out_info = normalize_output_info(image_buffer_info(input))
+    target = image_buffer_create(out_info.width, out_info.height, out_info.channels,
+                                 out_info.format, out_info.layout)
+    channels = input.channels
+    len_mean = len(mean)
+    len_inv = len(inv_std)
+
+    for y in range(input.height):
+        for x in range(input.width):
+            for c in range(channels):
+                raw = buf_get(input.data, input.stride_elems, input.origin_x, input.origin_y,
+                              input.channels, x, y, c)
+                norm_val = raw * (1.0 / 255.0)
+                r = (norm_val - mean[c % len_mean]) * inv_std[c % len_inv]
+                buf_set(target.data, target.stride_elems, target.origin_x, target.origin_y,
+                        target.channels, x, y, c, r)
+    return target
+
+
+# C# Apply(): dispatch on layout, then on whether the source is float.
+def normalize_apply(input: "ImageBuffer", mean: "list[f64]", inv_std: "list[f64]") -> "ImageBuffer":
+    if input.layout == _LAYOUT_CHW:
+        return normalize_apply_chw(input, mean, inv_std)
+    if input.is_float == 1:
+        return normalize_apply_hwc_float(input, mean, inv_std)
+    return normalize_apply_hwc_byte(input, mean, inv_std)
+
+
+def normalize_apply_imagenet(input: "ImageBuffer") -> "ImageBuffer":
+    mean = imagenet_mean()
+    std = imagenet_std()
+    normalize_validate(mean, std)
+    inv = normalize_inv_std(std)
+    return normalize_apply(input, mean, inv)

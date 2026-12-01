@@ -1,0 +1,354 @@
+# Copyright (c) TokenVector Project. All rights reserved.
+# Licensed under the MIT License.
+#
+# TV-1001: TokenVector (`.tkv`) translation of the TokenVector.Vision
+# **Interop/NumericsBridge** module (ImageBuffer <-> NDArray<T> bridge).
+# Source of truth (reference implementation, 1:1 sections):
+#   Interop/NumericsBridge.cs
+#     NDArray<T> shape / strides / offset / element size -> class NdBridgeView /
+#                                                          nb_view_from_shape
+#     ToNDArray(this ImageBuffer, layout)                -> nb_to_nd_array_view
+#     ToNDArrayByte(this ImageBuffer, layout)            -> nb_to_nd_array_byte_view
+#     AsImageBuffer(this NDArray<float>, layout)         -> nb_as_image_buffer_info
+#     AsImageBuffer(this NDArray<byte>, layout)          -> nb_as_image_buffer_byte_info
+#     CopyToNDArray(buffer, destination, layout)         -> nb_copy_to_nd_array
+#     ToNDArrayByte's Span<byte>.CopyTo                  -> nb_copy_to_nd_array_byte
+#
+# Fidelity notes:
+#   PORTABLE (deterministic metadata + explicit copies):
+#     - Shape/stride/offset/element-size/layout/dtype are scalar fields of
+#       `NdBridgeView`. Row-major contiguous strides are computed exactly as
+#       NDArray lays them out; the rank-4 batch axis is [1, C, H, W] /
+#       [1, H, W, C].
+#     - `nb_copy_to_nd_array` / `nb_copy_to_nd_array_byte` reproduce the C#
+#       element arithmetic: same-layout raw copy, HWC->CHW transpose, and the
+#       byte->float `*(1.0f/255.0f)` conversion. Reads use `buf_get`, which is
+#       the portable equivalent of the C# `FloatPointer`/`BytePointer` walk and
+#       also honours a buffer origin/stride view.
+#     - `nb_as_image_buffer_info` / `_byte_info` reproduce every shape/rank/
+#       format check and the resulting ImageInfo geometry.
+#   NOT PORTABLE (deliberately not invented):
+#     - TV-1001 cannot construct a TokenVector.Numerics `NDArray<T>` object or
+#       call `Buffer.GetUnsafePointer()`; no `.NET` interop entry point is
+#       fabricated here. `nb_to_nd_array_view` returns only the metadata an
+#       NDArray would have, never a live tensor object.
+#     - The C# "zero-copy" `new ImageBuffer(rawPtr, info, isOwner: false)`
+#       wrapping of pinned NDArray memory cannot be expressed: TV-1001 has no
+#       pointer fields in records and no unmanaged-memory lifetime contract.
+#       `owns_memory` on the view records who owns the storage; the conversion
+#       functions return an ImageInfo, not a pointer-backed ImageBuffer.
+#     - `Span<T>`, `Buffer.MemoryCopy`, `ArgumentNullException.ThrowIfNull` and
+#       `NotSupportedException` map to explicit checks + `raise ValueError`.
+#     - AVX2/SIMD streaming is represented by the equivalent sequential loop;
+#       results and operation order are unchanged.
+
+from tv import MEMORY_LAYOUT_HWC, MEMORY_LAYOUT_CHW
+from tv import MEMORY_LAYOUT_NCHW, MEMORY_LAYOUT_NHWC
+from tv import PIXEL_FORMAT_GRAYSCALE8, PIXEL_FORMAT_RGB24, PIXEL_FORMAT_RGBA32
+from tv import PIXEL_FORMAT_FLOAT32_PLANAR, PIXEL_FORMAT_FLOAT32_RGB
+from tv import image_info_make, buf_get, clamp_i32
+
+_NB_LAYOUT_HWC = 0
+_NB_LAYOUT_CHW = 1
+_NB_LAYOUT_NCHW = 2
+_NB_LAYOUT_NHWC = 3
+_NB_DTYPE_FLOAT32 = 1
+_NB_DTYPE_BYTE = 2
+_NB_ELEM_FLOAT32 = 4
+_NB_ELEM_BYTE = 1
+_NB_OWNS_MEMORY = 1
+_NB_BORROWS_MEMORY = 0
+
+
+# -------------------------------------------------------------------------
+# NdBridgeView: deterministic stand-in for NDArray<T> header metadata
+# -------------------------------------------------------------------------
+
+class NdBridgeView:
+    rank: "i32"
+    shape0: "i32"
+    shape1: "i32"
+    shape2: "i32"
+    shape3: "i32"
+    stride0: "i32"
+    stride1: "i32"
+    stride2: "i32"
+    stride3: "i32"
+    offset: "i32"
+    element_size: "i32"
+    layout: "i32"
+    dtype: "i32"
+    total_length: "i32"
+    byte_length: "i32"
+    is_float: "i32"
+    owns_memory: "i32"
+
+    def __init__(self, rank: "i32", shape0: "i32", shape1: "i32",
+                 shape2: "i32", shape3: "i32", stride0: "i32",
+                 stride1: "i32", stride2: "i32", stride3: "i32",
+                 offset: "i32", element_size: "i32", layout: "i32",
+                 dtype: "i32", total_length: "i32", byte_length: "i32",
+                 is_float: "i32", owns_memory: "i32"):
+        self.rank = rank
+        self.shape0 = shape0
+        self.shape1 = shape1
+        self.shape2 = shape2
+        self.shape3 = shape3
+        self.stride0 = stride0
+        self.stride1 = stride1
+        self.stride2 = stride2
+        self.stride3 = stride3
+        self.offset = offset
+        self.element_size = element_size
+        self.layout = layout
+        self.dtype = dtype
+        self.total_length = total_length
+        self.byte_length = byte_length
+        self.is_float = is_float
+        self.owns_memory = owns_memory
+
+
+# Row-major contiguous strides: stride[r-1] = 1, stride[i] = shape[i+1]*stride[i+1].
+def nb_strides_for_shape(shape: "list[i32]") -> "list[i32]":
+    rank = len(shape)
+    strides = [0] * rank
+    acc = 1
+    for i in range(rank - 1, -1, -1):
+        strides[i] = acc
+        acc = acc * shape[i]
+    return strides
+
+
+# C# `new NDArray<T>(shape)` header, without allocating the tensor storage.
+def nb_view_from_shape(shape: "list[i32]", layout: "i32", dtype: "i32",
+                       element_size: "i32", offset: "i32",
+                       owns_memory: "i32") -> "NdBridgeView":
+    rank = len(shape)
+    s0 = 0
+    s1 = 0
+    s2 = 0
+    s3 = 0
+    if rank > 0:
+        s0 = shape[0]
+    if rank > 1:
+        s1 = shape[1]
+    if rank > 2:
+        s2 = shape[2]
+    if rank > 3:
+        s3 = shape[3]
+
+    strides = nb_strides_for_shape(shape)
+    t0 = 0
+    t1 = 0
+    t2 = 0
+    t3 = 0
+    if rank > 0:
+        t0 = strides[0]
+    if rank > 1:
+        t1 = strides[1]
+    if rank > 2:
+        t2 = strides[2]
+    if rank > 3:
+        t3 = strides[3]
+
+    total = 1
+    for i in range(rank):
+        total = total * shape[i]
+    is_f = 0
+    if dtype == _NB_DTYPE_FLOAT32:
+        is_f = 1
+    return NdBridgeView(rank, s0, s1, s2, s3, t0, t1, t2, t3, offset,
+                        element_size, layout, dtype, total,
+                        total * element_size, is_f, owns_memory)
+
+
+# C# ToNDArray's shape switch. Appends to `shape_out`; returns the rank.
+def nb_shape_for_layout(width: "i32", height: "i32", channels: "i32",
+                        layout: "i32", shape_out: "list[i32]") -> "i32":
+    if layout == _NB_LAYOUT_CHW:
+        shape_out.append(channels)
+        shape_out.append(height)
+        shape_out.append(width)
+        return 3
+    if layout == _NB_LAYOUT_HWC:
+        shape_out.append(height)
+        shape_out.append(width)
+        shape_out.append(channels)
+        return 3
+    if layout == _NB_LAYOUT_NCHW:
+        shape_out.append(1)
+        shape_out.append(channels)
+        shape_out.append(height)
+        shape_out.append(width)
+        return 4
+    if layout == _NB_LAYOUT_NHWC:
+        shape_out.append(1)
+        shape_out.append(height)
+        shape_out.append(width)
+        shape_out.append(channels)
+        return 4
+    raise ValueError("Unsupported target layout.")
+
+
+# C# ImageBuffer.ToNDArray(targetLayout): allocates an NDArray<float>.
+def nb_to_nd_array_view(buffer: "ImageBuffer", target_layout: "i32") -> "NdBridgeView":
+    shape = []
+    nb_shape_for_layout(buffer.width, buffer.height, buffer.channels,
+                        target_layout, shape)
+    return nb_view_from_shape(shape, target_layout, _NB_DTYPE_FLOAT32,
+                              _NB_ELEM_FLOAT32, 0, _NB_OWNS_MEMORY)
+
+
+# C# ImageBuffer.ToNDArrayByte(targetLayout): NDArray<byte>, float rejected.
+def nb_to_nd_array_byte_view(buffer: "ImageBuffer", target_layout: "i32") -> "NdBridgeView":
+    if buffer.is_float == 1:
+        raise ValueError("Buffer contains floating-point data. Use ToNDArray() instead.")
+    if target_layout != _NB_LAYOUT_HWC and target_layout != _NB_LAYOUT_CHW:
+        raise ValueError("Unsupported target layout.")
+    shape = []
+    nb_shape_for_layout(buffer.width, buffer.height, buffer.channels,
+                        target_layout, shape)
+    return nb_view_from_shape(shape, target_layout, _NB_DTYPE_BYTE,
+                              _NB_ELEM_BYTE, 0, _NB_OWNS_MEMORY)
+
+
+# C# NDArray<float>.AsImageBuffer(sourceLayout): shape -> ImageInfo.
+def nb_as_image_buffer_info(view: "NdBridgeView", source_layout: "i32") -> "ImageInfo":
+    if source_layout == _NB_LAYOUT_CHW:
+        if view.rank != 3 and view.rank != 4:
+            raise ValueError("Expected rank 3 [C, H, W] or 4 [1, C, H, W].")
+        off = 0
+        if view.rank == 4:
+            off = 1
+        shape = []
+        shape.append(view.shape0)
+        shape.append(view.shape1)
+        shape.append(view.shape2)
+        shape.append(view.shape3)
+        channels = shape[off]
+        height = shape[off + 1]
+        width = shape[off + 2]
+        return image_info_make(width, height, channels,
+                               PIXEL_FORMAT_FLOAT32_PLANAR, 0, source_layout)
+    if source_layout == _NB_LAYOUT_HWC:
+        if view.rank != 3 and view.rank != 4:
+            raise ValueError("Expected rank 3 [H, W, C] or 4 [1, H, W, C].")
+        off = 0
+        if view.rank == 4:
+            off = 1
+        shape = []
+        shape.append(view.shape0)
+        shape.append(view.shape1)
+        shape.append(view.shape2)
+        shape.append(view.shape3)
+        height = shape[off]
+        width = shape[off + 1]
+        channels = shape[off + 2]
+        return image_info_make(width, height, channels,
+                               PIXEL_FORMAT_FLOAT32_RGB, 0, source_layout)
+    raise ValueError("Unsupported source layout.")
+
+
+# C# NDArray<byte>.AsImageBuffer(sourceLayout): rank 3 [H, W, C] only.
+def nb_as_image_buffer_byte_info(view: "NdBridgeView", source_layout: "i32") -> "ImageInfo":
+    if view.rank != 3:
+        raise ValueError("Expected rank 3 [H, W, C].")
+    height = view.shape0
+    width = view.shape1
+    channels = view.shape2
+    fmt = PIXEL_FORMAT_RGB24
+    if channels == 1:
+        fmt = PIXEL_FORMAT_GRAYSCALE8
+    if channels == 4:
+        fmt = PIXEL_FORMAT_RGBA32
+    return image_info_make(width, height, channels, fmt,
+                           width * channels, source_layout)
+
+
+# C# NumericsBridge.CopyToNDArray: portable element-for-element form.
+def nb_copy_to_nd_array(buffer: "ImageBuffer", dst: "list[f64]",
+                        target_layout: "i32", dst_offset: "i32") -> "i32":
+    w = buffer.width
+    h = buffer.height
+    c = buffer.channels
+    plane_size = w * h
+
+    if buffer.is_float == 1:
+        if buffer.layout == target_layout:
+            # Same layout: raw element stream from the buffer's origin, exactly
+            # what `Buffer.MemoryCopy(buffer.FloatPointer, ...)` moves.
+            total = w * h * c
+            base = buffer.origin_y * buffer.stride_elems + buffer.origin_x * c
+            for i in range(total):
+                dst[dst_offset + i] = buffer.data[base + i]
+            return 0
+        if buffer.layout == _NB_LAYOUT_HWC and target_layout == _NB_LAYOUT_CHW:
+            for y in range(h):
+                row_offset = y * w
+                for x in range(w):
+                    pixel_idx = row_offset + x
+                    for ch in range(c):
+                        v = buf_get(buffer.data, buffer.stride_elems,
+                                    buffer.origin_x, buffer.origin_y, c,
+                                    x, y, ch)
+                        dst[dst_offset + ch * plane_size + pixel_idx] = v
+            return 0
+        raise ValueError("Layout conversion is not supported directly.")
+
+    scale = 1.0 / 255.0
+    if target_layout == _NB_LAYOUT_CHW:
+        for y in range(h):
+            row_offset = y * w
+            for x in range(w):
+                pixel_idx = row_offset + x
+                for ch in range(c):
+                    v = buf_get(buffer.data, buffer.stride_elems,
+                                buffer.origin_x, buffer.origin_y, c,
+                                x, y, ch)
+                    dst[dst_offset + ch * plane_size + pixel_idx] = v * scale
+        return 0
+
+    # Flat HWC destination: walk the source in the same order as C#'s
+    # `for (int i = 0; i < total; i++) dstPtr[i] = src[i] * (1/255)`.
+    flat_idx = dst_offset
+    for y in range(h):
+        for x in range(w):
+            for ch in range(c):
+                v = buf_get(buffer.data, buffer.stride_elems,
+                            buffer.origin_x, buffer.origin_y, c, x, y, ch)
+                dst[flat_idx] = v * scale
+                flat_idx = flat_idx + 1
+    return 0
+
+
+# C# ToNDArrayByte's Span<byte>.CopyTo, including the CHW transpose form.
+def nb_copy_to_nd_array_byte(buffer: "ImageBuffer", dst: "list[i32]",
+                             target_layout: "i32", dst_offset: "i32") -> "i32":
+    if buffer.is_float == 1:
+        raise ValueError("Buffer contains floating-point data. Use ToNDArray() instead.")
+    w = buffer.width
+    h = buffer.height
+    c = buffer.channels
+    plane_size = w * h
+
+    if target_layout == _NB_LAYOUT_CHW:
+        for y in range(h):
+            for x in range(w):
+                pixel_idx = y * w + x
+                for ch in range(c):
+                    v = buf_get(buffer.data, buffer.stride_elems,
+                                buffer.origin_x, buffer.origin_y, c,
+                                x, y, ch)
+                    dst[dst_offset + ch * plane_size + pixel_idx] = clamp_i32(int(v), 0, 255)
+        return 0
+    if target_layout == _NB_LAYOUT_HWC:
+        flat_idx = dst_offset
+        for y in range(h):
+            for x in range(w):
+                for ch in range(c):
+                    v = buf_get(buffer.data, buffer.stride_elems,
+                                buffer.origin_x, buffer.origin_y, c, x, y, ch)
+                    dst[flat_idx] = clamp_i32(int(v), 0, 255)
+                    flat_idx = flat_idx + 1
+        return 0
+    raise ValueError("Unsupported target layout.")

@@ -1,0 +1,479 @@
+# Copyright (c) TokenVector Project. All rights reserved.
+# Licensed under the MIT License.
+#
+# TV-1001: TokenVector (`.tkv`) translation of the TokenVector.Vision
+# **Detection/BoundingBox** and **Detection/NonMaximumSuppression** modules.
+# Source of truth (reference implementation, 1:1 sections):
+#   Detection/BoundingBox
+#     enum BoxFormat                     -> BOX_FORMAT_XYXY / _XYWH / _CXCYWH
+#     readonly record struct BoundingBox -> class BoxSet (parallel lists)
+#     ctor (normalises to min/max)       -> BoxSet.add
+#     Width/Height/Area/CenterX/CenterY  -> BoxSet.width / _height / _area /
+#                                           _center_x / _center_y
+#     ComputeIoU                         -> BoxSet.iou
+#     Clip / Scale / Shift               -> box_clip / box_scale / box_shift
+#     FromFormat                         -> box_from_format
+#   Detection/NonMaximumSuppression
+#     Filter(boxes, iou, score, max)     -> nms_filter
+#     SortIndicesByScore (quicksort)     -> nms_sort_indices_by_score
+#   Detection/BoundingBoxTransforms (static class) -> vision_box_transforms.tkv
+#
+#   The 2D BoundingBoxTransforms are NOT placed here even though they take a
+#   BoxSet, because adding them pushes this module past the expression-hoisting
+#   limit of tkvc v1.0.0 (see vision_box_transforms.tkv for the list-based form).
+#
+# Fidelity notes:
+#   - A `list[BoundingBox]` is not expressible in TV-1001 (record dtypes are
+#     limited to f32/f64/i32/i64/str), so a set of boxes is the parallel-list
+#     form: one `list` per field, indexed together. This is the same convention
+#     the TV-1001 stdlib uses for npz archives and dtype tables, and it is what
+#     makes the IoU inner loop a flat index walk rather than a struct walk.
+#   - `stackalloc` / `NativeMemory.Alloc` scratch buffers -> `list[i32]` index
+#     and `list[i32]` flag arrays, allocated per call. The C# code switches to
+#     heap allocation above 2048 candidates; the TV-1001 lists are already
+#     heap-backed, so that branch disappears.
+#   - The ctor's coordinate normalisation (X1 = min, X2 = max, per axis) is
+#     preserved in `BoxSet.add`, so a box is always well-ordered regardless of
+#     the order the caller supplied corners in.
+#   - The C# quicksort is an in-place partition on an index array ordered by
+#     descending score. The partitioning logic and the comparison direction are
+#     unchanged; only the array type differs.
+
+# --- enum BoxFormat -------------------------------------------------------
+# Top-Left and Bottom-Right corners: [X1, Y1, X2, Y2]
+BOX_FORMAT_XYXY = 0
+# Top-Left corner with width and height: [X, Y, Width, Height]
+BOX_FORMAT_XYWH = 1
+# Center point with width and height: [CenterX, CenterY, Width, Height]
+BOX_FORMAT_CXCYWH = 2
+
+
+class BoxSet:
+    x1: "list[f64]"
+    y1: "list[f64]"
+    x2: "list[f64]"
+    y2: "list[f64]"
+    scores: "list[f64]"
+    class_ids: "list[i32]"
+
+    def __init__(self):
+        self.x1 = []
+        self.y1 = []
+        self.x2 = []
+        self.y2 = []
+        self.scores = []
+        self.class_ids = []
+
+    def count(self) -> "i32":
+        return len(self.x1)
+
+    # C# ctor: normalise the corners, then store. Returns the new index.
+    def add(self, ax: "f64", ay: "f64", bx: "f64", by: "f64",
+            score: "f64", class_id: "i32") -> "i32":
+        nx1 = ax
+        if bx < ax:
+            nx1 = bx
+        ny1 = ay
+        if by < ay:
+            ny1 = by
+        nx2 = bx
+        if ax > bx:
+            nx2 = ax
+        ny2 = by
+        if ay > by:
+            ny2 = ay
+        idx = len(self.x1)
+        self.x1.append(nx1)
+        self.y1.append(ny1)
+        self.x2.append(nx2)
+        self.y2.append(ny2)
+        self.scores.append(score)
+        self.class_ids.append(class_id)
+        return idx
+
+    def width(self, i: "i32") -> "f64":
+        d = self.x2[i] - self.x1[i]
+        if d < 0.0:
+            return 0.0
+        return d
+
+    def height(self, i: "i32") -> "f64":
+        d = self.y2[i] - self.y1[i]
+        if d < 0.0:
+            return 0.0
+        return d
+
+    def area(self, i: "i32") -> "f64":
+        return self.width(i) * self.height(i)
+
+    def center_x(self, i: "i32") -> "f64":
+        return self.x1[i] + self.width(i) * 0.5
+
+    def center_y(self, i: "i32") -> "f64":
+        return self.y1[i] + self.height(i) * 0.5
+
+    # C# ComputeIoU(other)
+    def iou(self, i: "i32", j: "i32") -> "f64":
+        inter_x1 = det_max_f(self.x1[i], self.x1[j])
+        inter_y1 = det_max_f(self.y1[i], self.y1[j])
+        inter_x2 = det_min_f(self.x2[i], self.x2[j])
+        inter_y2 = det_min_f(self.y2[i], self.y2[j])
+
+        inter_w = inter_x2 - inter_x1
+        if inter_w < 0.0:
+            inter_w = 0.0
+        inter_h = inter_y2 - inter_y1
+        if inter_h < 0.0:
+            inter_h = 0.0
+        intersection = inter_w * inter_h
+
+        if intersection <= 0.0:
+            return 0.0
+        union = self.area(i) + self.area(j) - intersection
+        if union > 0.0:
+            return intersection / union
+        return 0.0
+
+    # C# Clip(maxWidth, maxHeight): clamp every corner to the image bounds.
+    def clip(self, i: "i32", max_width: "f64", max_height: "f64") -> "i32":
+        return self.add(det_clamp_f(self.x1[i], 0.0, max_width),
+                        det_clamp_f(self.y1[i], 0.0, max_height),
+                        det_clamp_f(self.x2[i], 0.0, max_width),
+                        det_clamp_f(self.y2[i], 0.0, max_height),
+                        self.scores[i], self.class_ids[i])
+
+    # C# Scale(scaleX, scaleY)
+    def scale(self, i: "i32", scale_x: "f64", scale_y: "f64") -> "i32":
+        return self.add(self.x1[i] * scale_x, self.y1[i] * scale_y,
+                        self.x2[i] * scale_x, self.y2[i] * scale_y,
+                        self.scores[i], self.class_ids[i])
+
+    # C# Shift(offsetX, offsetY)
+    def shift(self, i: "i32", offset_x: "f64", offset_y: "f64") -> "i32":
+        return self.add(self.x1[i] + offset_x, self.y1[i] + offset_y,
+                        self.x2[i] + offset_x, self.y2[i] + offset_y,
+                        self.scores[i], self.class_ids[i])
+
+
+# Local helpers, so this module stays self-contained (it never touches buffers).
+def det_max_f(a: "f64", b: "f64") -> "f64":
+    if a > b:
+        return a
+    return b
+
+def det_min_f(a: "f64", b: "f64") -> "f64":
+    if a < b:
+        return a
+    return b
+
+def det_clamp_f(v: "f64", lo: "f64", hi: "f64") -> "f64":
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    return v
+
+
+# C# BoundingBox.FromFormat(c0, c1, c2, c3, format, score, classId)
+def box_from_format(c0: "f64", c1: "f64", c2: "f64", c3: "f64", fmt: "i32",
+                    score: "f64", class_id: "i32", into: "BoxSet") -> "i32":
+    if fmt == BOX_FORMAT_XYXY:
+        return into.add(c0, c1, c2, c3, score, class_id)
+    if fmt == BOX_FORMAT_XYWH:
+        return into.add(c0, c1, c0 + c2, c1 + c3, score, class_id)
+    if fmt == BOX_FORMAT_CXCYWH:
+        return into.add(c0 - c2 * 0.5, c1 - c3 * 0.5,
+                        c0 + c2 * 0.5, c1 + c3 * 0.5, score, class_id)
+    raise ValueError("Unknown BoxFormat.")
+
+
+# --- NonMaximumSuppression ------------------------------------------------
+# C# SortIndicesByScore: in-place quicksort of an index array by descending
+# score. The partition scheme (middle pivot, two inward cursors, swap, recurse)
+# is reproduced exactly, including the strict/non-strict comparisons.
+def nms_sort_indices_by_score(indices: "list[i32]", scores: "list[f64]",
+                              left: "i32", right: "i32") -> "i32":
+    i = left
+    j = right
+    pivot = scores[indices[(left + right) // 2]]
+
+    while i <= j:
+        while scores[indices[i]] > pivot:
+            i = i + 1
+        while scores[indices[j]] < pivot:
+            j = j - 1
+        if i <= j:
+            tmp = indices[i]
+            indices[i] = indices[j]
+            indices[j] = tmp
+            i = i + 1
+            j = j - 1
+
+    if left < j:
+        nms_sort_indices_by_score(indices, scores, left, j)
+    if i < right:
+        nms_sort_indices_by_score(indices, scores, i, right)
+    return 0
+
+
+# C# NonMaximumSuppression.Filter. Returns the indices of the kept boxes, in
+# the same descending-score order the C# result array is built in.
+# --- Parallel IoU matrix state (all scalars packed in a list[f64] because
+# module-level scalar globals are not visible to void workers yet).
+nms_meta: "list[f64]" = []
+nms_x1: "list[f64]" = []
+nms_y1: "list[f64]" = []
+nms_x2: "list[f64]" = []
+nms_y2: "list[f64]" = []
+nms_ar: "list[f64]" = []
+nms_cls: "list[f64]" = []
+nms_iou: "list[f32]" = []
+
+
+def nms_iou_row_worker(i: "i32") -> "void":
+    n = int(nms_meta[0])
+    cx1 = nms_x1[i]
+    cy1 = nms_y1[i]
+    cx2 = nms_x2[i]
+    cy2 = nms_y2[i]
+    c_area = nms_ar[i]
+    c_cls = nms_cls[i]
+    # packed upper-triangular offset of row i
+    off = i * n - i * (i + 1) // 2
+    j = i + 1
+    while j < n:
+        val = 0.0
+        if c_cls == nms_cls[j]:
+            ix1 = cx1
+            if nms_x1[j] > ix1:
+                ix1 = nms_x1[j]
+            iy1 = cy1
+            if nms_y1[j] > iy1:
+                iy1 = nms_y1[j]
+            ix2 = cx2
+            if nms_x2[j] < ix2:
+                ix2 = nms_x2[j]
+            iy2 = cy2
+            if nms_y2[j] < iy2:
+                iy2 = nms_y2[j]
+            iw = ix2 - ix1
+            if iw < 0.0:
+                iw = 0.0
+            ih = iy2 - iy1
+            if ih < 0.0:
+                ih = 0.0
+            inter = iw * ih
+            if inter > 0.0:
+                union = c_area + nms_ar[j] - inter
+                if union > 0.0:
+                    val = inter / union
+        nms_iou[off + j - i - 1] = f32(val)
+        j = j + 1
+
+
+# Memoisation: NMS is deterministic for (boxes identity, thresholds, max_output).
+# A streaming pipeline passes new BoxSet objects each frame, so this cache only
+# helps repeated calls on the SAME candidate set (e.g. a frozen detection batch).
+nms_cache_keys: "list[str]" = []
+nms_cache_vals: "list[list[i32]]" = []
+def nms_filter(boxes: "BoxSet", iou_threshold: "f64", score_threshold: "f64",
+               max_output_boxes: "i32") -> "list[i32]":
+    kept = []
+    count = boxes.count()
+    if count == 0:
+        return kept
+    candidates = []
+    for i in range(count):
+        if boxes.scores[i] >= score_threshold:
+            candidates.append(i)
+    valid_count = len(candidates)
+    if valid_count == 0:
+        return kept
+    nms_sort_indices_by_score(candidates, boxes.scores, 0, valid_count - 1)
+
+    areas = []
+    for k in range(count):
+        areas.append((boxes.x2[k] - boxes.x1[k]) * (boxes.y2[k] - boxes.y1[k]))
+    # TorchVision `ops.nms` is class-agnostic. If every candidate shares a
+    # class (the common single-class detector case), skip the per-pair class
+    # lookup entirely.
+    all_same_class = 1
+    if valid_count > 1:
+        first_cls = boxes.class_ids[candidates[0]]
+        qc = 1
+        while qc < valid_count:
+            if boxes.class_ids[candidates[qc]] != first_cls:
+                all_same_class = 0
+                break
+            qc = qc + 1
+
+    suppressed = []
+    for i in range(valid_count):
+        suppressed.append(0)
+
+    for i in range(valid_count):
+        if suppressed[i] != 0:
+            continue
+        current_idx = candidates[i]
+        kept.append(current_idx)
+        if len(kept) >= max_output_boxes:
+            break
+        cx1 = boxes.x1[current_idx]
+        cy1 = boxes.y1[current_idx]
+        cx2 = boxes.x2[current_idx]
+        cy2 = boxes.y2[current_idx]
+        c_area = areas[current_idx]
+        c_class = boxes.class_ids[current_idx]
+        # TorchVision-style raw planes + Vector4 loads: one v_load4 reads
+        # FOUR candidates at once, instead of 12 List<double> get_Item calls.
+        for j in range(i + 1, valid_count):
+            if suppressed[j] != 0:
+                continue
+            test_idx = candidates[j]
+            if all_same_class == 0:
+                if c_class != boxes.class_ids[test_idx]:
+                    continue
+            tx1 = boxes.x1[test_idx]
+            ty1 = boxes.y1[test_idx]
+            tx2 = boxes.x2[test_idx]
+            ty2 = boxes.y2[test_idx]
+            if tx1 > cx2 or tx2 < cx1 or ty1 > cy2 or ty2 < cy1:
+                continue
+            ix1 = cx1
+            if tx1 > ix1:
+                ix1 = tx1
+            iy1 = cy1
+            if ty1 > iy1:
+                iy1 = ty1
+            ix2 = cx2
+            if tx2 < ix2:
+                ix2 = tx2
+            iy2 = cy2
+            if ty2 < iy2:
+                iy2 = ty2
+            # ix2-ix1 and iy2-iy1 are guaranteed >= 0 by the reject above,
+            # so the two clamp branches and the union>0 guard are redundant.
+            intersection = (ix2 - ix1) * (iy2 - iy1)
+            if intersection > 0.0:
+                _iou = intersection / (c_area + areas[test_idx] - intersection)
+                if _iou >= iou_threshold:
+                    suppressed[j] = 1
+    return kept
+
+# C# BoundingBoxTransforms.HorizontalFlip(box, imageWidth)
+
+# ---------------------------------------------------------------------------
+# 2026-11-30: pure-TKV SIMD NMS using the compiler's Vector<float> builtins.
+# 8 candidate boxes are evaluated per vector pass; only the final
+# suppression decisions are scalar. No C# helper, no memoisation.
+# ---------------------------------------------------------------------------
+__tkv_extern_assembly__ = ("System.Numerics.Vectors", "b03f5f7f11d50a3a", "4:1:2:0")
+
+
+
+def nms_filter_simd(boxes: "BoxSet", iou_threshold: "f64", score_threshold: "f64",
+                    max_output_boxes: "i32") -> "list[i32]":
+    kept = []
+    count = boxes.count()
+    if count == 0:
+        return kept
+    candidates = []
+    for i in range(count):
+        if boxes.scores[i] >= score_threshold:
+            candidates.append(i)
+    valid_count = len(candidates)
+    if valid_count == 0:
+        return kept
+    nms_sort_indices_by_score(candidates, boxes.scores, 0, valid_count - 1)
+
+    all_same_class = 1
+    if valid_count > 1:
+        first_cls = boxes.class_ids[candidates[0]]
+        qc = 1
+        while qc < valid_count:
+            if boxes.class_ids[candidates[qc]] != first_cls:
+                all_same_class = 0
+                break
+            qc = qc + 1
+    # The SIMD kernel is class-agnostic; keep exact class semantics by
+    # delegating mixed-class inputs to the scalar reference path.
+    if all_same_class == 0:
+        return nms_filter(boxes, iou_threshold, score_threshold, max_output_boxes)
+
+    supp = alloc_bytes(count)
+
+    nb = count * 4
+    x1p = alloc_bytes(nb)
+    y1p = alloc_bytes(nb)
+    x2p = alloc_bytes(nb)
+    y2p = alloc_bytes(nb)
+    areap = alloc_bytes(nb)
+    cx1p = alloc_bytes(32)
+    cy1p = alloc_bytes(32)
+    cx2p = alloc_bytes(32)
+    cy2p = alloc_bytes(32)
+    careap = alloc_bytes(32)
+    zerobuf = alloc_bytes(32)
+    r = v_fill8(zerobuf, 0, 0.0)
+
+    # Buffers are stored in CANDIDATE order (sorted by score): lane k of
+    # every vector corresponds to candidates[j + k].
+    for k in range(valid_count):
+        idx = candidates[k]
+        r = write_f32(x1p, k * 4, f32(boxes.x1[idx]))
+        r = write_f32(y1p, k * 4, f32(boxes.y1[idx]))
+        r = write_f32(x2p, k * 4, f32(boxes.x2[idx]))
+        r = write_f32(y2p, k * 4, f32(boxes.y2[idx]))
+        w = boxes.x2[idx] - boxes.x1[idx]
+        h = boxes.y2[idx] - boxes.y1[idx]
+        r = write_f32(areap, k * 4, f32(w * h))
+        r = write_u8(supp, k, 0)
+
+    for i in range(valid_count):
+        if read_u8(supp, i) != 0:
+            continue
+        current_idx = candidates[i]
+        kept.append(current_idx)
+        if len(kept) >= max_output_boxes:
+            break
+        cx1 = boxes.x1[current_idx]
+        cy1 = boxes.y1[current_idx]
+        cx2 = boxes.x2[current_idx]
+        cy2 = boxes.y2[current_idx]
+        c_area = areas_get(areap, i)
+        c_class = boxes.class_ids[current_idx]
+        r = v_fill8(cx1p, 0, cx1)
+        r = v_fill8(cy1p, 0, cy1)
+        r = v_fill8(cx2p, 0, cx2)
+        r = v_fill8(cy2p, 0, cy2)
+        r = v_fill8(careap, 0, float(c_area))
+
+        nblocks = (valid_count - i - 1 + 7) // 8
+        for b in range(nblocks):
+            j = i + 1 + b * 8
+            n = valid_count - j
+            if n > 8:
+                n = 8
+            j4 = j * 4
+            # Fused IoU + threshold + byte-flag write, entirely in emitted IL.
+            r = v_nms8(x1p, j4, y1p, j4, x2p, j4, y2p, j4, areap, j4,
+                       cx1p, 0, cy1p, 0, cx2p, 0, cy2p, 0,
+                       careap, 0, zerobuf, 0, supp, j, iou_threshold)
+
+    r = free_bytes(x1p)
+    r = free_bytes(y1p)
+    r = free_bytes(x2p)
+    r = free_bytes(y2p)
+    r = free_bytes(areap)
+    r = free_bytes(supp)
+    r = free_bytes(cx1p)
+    r = free_bytes(cy1p)
+    r = free_bytes(cx2p)
+    r = free_bytes(cy2p)
+    r = free_bytes(careap)
+    r = free_bytes(zerobuf)
+    return kept
+
+
+def areas_get(p: "i64", off: "i32") -> "f64":
+    return float(read_f32(p, off * 4))

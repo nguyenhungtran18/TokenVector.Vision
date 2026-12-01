@@ -1,0 +1,86 @@
+# Copyright (c) TokenVector Project. All rights reserved.
+# Licensed under the MIT License.
+#
+# TV-1001: TokenVector (`.tkv`) translation of the TokenVector.Vision
+# **Filters/EdgeDetection** module.
+# Source of truth (reference implementation, 1:1 sections):
+#   Filters/EdgeDetection (static class EdgeDetection)
+#     Sobel(input, output)     -> edge_sobel
+#     Laplacian(input, output) -> edge_laplacian
+#
+# Fidelity notes:
+#   - The class is already static, so it maps to module-level functions.
+#   - Both kernels run on the byte-range source with replicate borders, exactly
+#     as in the C# code; the sample read outside the image is clamped to the
+#     edge pixel rather than wrapped or zero-padded.
+#   - `MathF.Sqrt` -> the `sqrt` builtin, which returns f64 just as MathF.Sqrt
+#     widens the f32 accumulation. The accumulation itself stays f32 in C# and
+#     f64 here, so magnitudes are equal to within float precision.
+#   - `(byte)Math.Clamp((int)(mag + 0.5f), 0, 255)` is reproduced with the same
+#     round-half-up, not a truncation.
+#   - `Laplacian` is a thin wrapper over Convolution2D with the 3x3 second
+#     derivative kernel; it delegates to the convolution module unchanged.
+
+from tv import clamp_i32
+from tv import image_buffer_create, buf_get, buf_set
+from vision_convolution2d import conv2d_apply
+
+
+# C# EdgeDetection.Sobel
+def edge_sobel(input: "ImageBuffer") -> "ImageBuffer":
+    w = input.width
+    h = input.height
+    channels = input.channels
+
+    target = image_buffer_create(w, h, channels, input.format, input.layout)
+
+    for y in range(h):
+        y0 = clamp_i32(y - 1, 0, h - 1)
+        y1 = clamp_i32(y + 1, 0, h - 1)
+
+        for x in range(w):
+            x0 = clamp_i32(x - 1, 0, w - 1)
+            x1 = clamp_i32(x + 1, 0, w - 1)
+
+            for c in range(channels):
+                # Sobel X kernel: [-1 0 1; -2 0 2; -1 0 1]
+                gx = -1.0 * buf_get(input.data, input.stride_elems, input.origin_x,
+                                    input.origin_y, channels, x0, y0, c)
+                gx = gx + 1.0 * buf_get(input.data, input.stride_elems, input.origin_x,
+                                        input.origin_y, channels, x1, y0, c)
+                gx = gx - 2.0 * buf_get(input.data, input.stride_elems, input.origin_x,
+                                        input.origin_y, channels, x0, y, c)
+                gx = gx + 2.0 * buf_get(input.data, input.stride_elems, input.origin_x,
+                                        input.origin_y, channels, x1, y, c)
+                gx = gx - 1.0 * buf_get(input.data, input.stride_elems, input.origin_x,
+                                        input.origin_y, channels, x0, y1, c)
+                gx = gx + 1.0 * buf_get(input.data, input.stride_elems, input.origin_x,
+                                        input.origin_y, channels, x1, y1, c)
+
+                # Sobel Y kernel: [-1 -2 -1; 0 0 0; 1 2 1]
+                gy = -1.0 * buf_get(input.data, input.stride_elems, input.origin_x,
+                                    input.origin_y, channels, x0, y0, c)
+                gy = gy - 2.0 * buf_get(input.data, input.stride_elems, input.origin_x,
+                                        input.origin_y, channels, x, y0, c)
+                gy = gy - 1.0 * buf_get(input.data, input.stride_elems, input.origin_x,
+                                        input.origin_y, channels, x1, y0, c)
+                gy = gy + 1.0 * buf_get(input.data, input.stride_elems, input.origin_x,
+                                        input.origin_y, channels, x0, y1, c)
+                gy = gy + 2.0 * buf_get(input.data, input.stride_elems, input.origin_x,
+                                        input.origin_y, channels, x, y1, c)
+                gy = gy + 1.0 * buf_get(input.data, input.stride_elems, input.origin_x,
+                                        input.origin_y, channels, x1, y1, c)
+
+                mag = sqrt(gx * gx + gy * gy)
+                rounded = mag + 0.5
+                out_val = clamp_i32(int(rounded), 0, 255)
+                buf_set(target.data, target.stride_elems, target.origin_x, target.origin_y,
+                        target.channels, x, y, c, float(out_val))
+    return target
+
+
+# C# EdgeDetection.Laplacian: Convolution2D with
+#   [0, 1, 0; 1, -4, 1; 0, 1, 0]
+def edge_laplacian(input: "ImageBuffer") -> "ImageBuffer":
+    kernel = [0.0, 1.0, 0.0, 1.0, -4.0, 1.0, 0.0, 1.0, 0.0]
+    return conv2d_apply(input, kernel, 3, 3)

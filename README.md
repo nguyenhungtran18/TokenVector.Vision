@@ -1,196 +1,226 @@
-# TokenVector.Vision: Ultra-High Performance Zero-GC Computer Vision & Tensor Transforms Engine
+# TokenVector.Vision v1.0.1 — Pure TokenVector (`.tkv`) Vision Engine
 
-[![Build Status](https://img.shields.io/badge/build-passing-brightgreen.svg)]()
-[![Target Framework](https://img.shields.io/badge/.NET-8.0%20%7C%209.0-blue.svg)]()
-[![C# Version](https://img.shields.io/badge/C%23-12.0-purple.svg)]()
-[![Memory](https://img.shields.io/badge/GC%20Allocation-0%20Bytes-success.svg)]()
-[![SIMD Acceleration](https://img.shields.io/badge/SIMD-AVX2%20%7C%20FMA%20%7C%20SSE41-orange.svg)]()
-[![License](https://img.shields.io/badge/License-MIT-green.svg)]()
+[![Version](https://img.shields.io/badge/version-1.0.1-blue.svg)](RELEASE_NOTES.md)
+[![Language](https://img.shields.io/badge/source-100%25%20TokenVector-6f42c1.svg)](src/tokenvector)
+[![C#](https://img.shields.io/badge/C%23-0%20files-lightgrey.svg)](src/tokenvector)
+[![Tests](https://img.shields.io/badge/tests-747%20checks%20%2F%200%20fail-brightgreen.svg)](TEST_REPORT.md)
+[![Platform](https://img.shields.io/badge/platform-Windows%20x64-0078d4.svg)](docs/VIEWER_ACCEPTANCE.md)
+[![License](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-**TokenVector.Vision** is an industrial-grade, Zero-GC computer vision and image transformation engine, built specifically for real-time deep learning and vision AI pipelines in the TokenVector Ecosystem.
+**TokenVector.Vision** is a computer-vision and image-transformation engine written
+entirely in **TokenVector (`.tkv`)**. The former C# implementation is gone: there
+are **no `.cs`, `.csproj` or `.sln` files** in this repository, and the product is
+built with the TokenVector compiler (`tkvc-tv.exe`).
 
----
-
-## 🌐 The TokenVector AI Ecosystem Overview
-
-**TokenVector** is a next-generation AI and High-Performance Computing (HPC) ecosystem engineered entirely in **C# 12 / .NET 8/9 Native AOT**, designed to bring C++/CUDA-grade execution speed to modern .NET with **0% Garbage Collection overhead (Zero-GC)**:
-
-```
-                         ╔══════════════════════════════════════════════╗
-                         ║         THE TOKENVECTOR AI ECOSYSTEM         ║
-                         ╚══════════════════════════════════════════════╝
-                                                │
-         ┌────────────────────────┬─────────────┴────────────┬────────────────────────┐
-         ▼                        ▼                          ▼                        ▼
-┌──────────────────┐    ┌──────────────────┐       ┌──────────────────┐     ┌──────────────────┐
-│TokenVector.Vision│    │TokenVector.Numerics│     │ TokenVector.Text │     │ TokenVector.Data │
-│(Computer Vision  │    │  (Linear Algebra │       │(Text, Tokenizer, │     │ (Data Pipeline & │
-│  2D & 3D Voxel)  │    │  & NDArray Core) │       │ Embeddings & LLM)│     │  Double-Buffer)  │
-└────────┬─────────┘    └────────┬─────────┘       └────────┬─────────┘     └────────┬─────────┘
-         │                       │                          │                        │
-         └───────────────────────┼──────────────────────────┴────────────────────────┘
-                                 ▼
-                     ┌────────────────────────┐
-                     │ TokenVector.Inference  │
-                     │  (Embedded Inference:  │
-                     │  Vision & LLM Models)  │
-                     └────────────────────────┘
-```
-
-### Core Components in the Ecosystem:
-1. **[`TokenVector.Numerics`](https://github.com/nguyenhungtran18/TokenVector.Numerics)**: High-performance linear algebra and N-dimensional array (`NDArray<T>`) tensor core accelerated by AVX2/AVX-512/FMA intrinsics with zero-copy interoperability.
-2. **[`TokenVector.Vision`](https://github.com/nguyenhungtran18/TokenVector.Vision)**: 2D & 3D Volumetric vision engine, 1-Pass Fused SIMD transforms, YOLO Letterbox, NMS, and ImagePainter outperforming TorchVision and ImageSharp.
-3. **[`TokenVector.Text`](https://github.com/nguyenhungtran18/TokenVector.Text)**: High-speed Zero-GC text processing, tokenization algorithms (BPE, WordPiece, SentencePiece), vector embeddings, and LLM preprocessing pipeline.
-4. **`TokenVector.Data`**: High-throughput multi-threaded double-buffering prefetching pipeline eliminating I/O bottlenecks during model training.
-5. **`TokenVector.Inference`**: Lightweight embedded neural network execution engine running YOLO, Vision Transformers (ViT), CNNs, UNet3D, and language models natively.
+The repository contains **22 `.tkv` modules** (≈320 functions, 18 records) covering
+image buffers, codecs, resizing, normalization, fused preprocessing, filters,
+edge/Canny detection, datasets/dataloaders, detection + NMS, letterbox, painting,
+the Numerics bridge and 3D volumes — plus a native Windows image viewer and a
+complete test suite.
 
 ---
 
-## 🎯 Core Applications & Use Cases
+## Quick start
 
-### 1. High-Speed Image Preprocessing for AI & Deep Learning (CNN, ViT, YOLO, ResNet)
-Converts raw images into deep-learning-ready planar tensors $[Channels, Height, Width]$ with SIMD-accelerated spatial resizing (`ResizeTransform`), cropping (`CropTransforms`), flipping (`GeometricTransforms`), color augmentation (`ColorJitterTransform`), and statistical normalization (`NormalizeTransform`).
+Requirements: Windows 10/11 x64 and the TokenVector toolchain
+(`tkvc-tv.exe` v1.0.15). No .NET SDK or runtime is required to build this project.
 
-### 2. Elimination of GC Pauses (Zero-GC for Real-Time Video & Camera Streams)
-Standard .NET vision libraries allocate objects on the managed heap, triggering garbage collection cycles that cause frame drops and latency spikes. `TokenVector.Vision` utilizes 100% 64-byte aligned unmanaged memory (`byte*`, `float*`) via `ImageBuffer`, guaranteeing **0 bytes GC allocation** on hot execution paths for jitter-free real-time streaming.
+```powershell
+cd D:\TokenVector.Vision
 
-### 3. 3.24x Speedup with Fused 1-Pass Operator (`ResizeNormalizeCHW`)
-Traditional vision pipelines execute 3 separate passes with 3 roundtrips to system RAM (`Resize` $\to$ `Normalize` $\to$ `Transpose HWC -> CHW`). `TokenVector.Vision` fuses all three stages into a **single CPU loop**, keeping intermediate pixel representations entirely inside SIMD AVX2 registers and L1 cache, eliminating RAM bandwidth bottlenecks.
+# 1. Compile the whole library (verify mode, no entry point needed)
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build_tokenvector.ps1 -VerifyOnly
 
-### 4. Zero-Copy Interoperability with `TokenVector.Numerics`
-Through `NumericsBridge`, `ImageBuffer` binds directly into `NDArray<float>` or `NDArray<byte>` in **0 nanoseconds** ($O(1)$ pointer wrapping), eliminating memory duplication between image processing and numerical tensor math.
+# 2. Run the pure-TKV smoke suite (13 files)
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_tokenvector_tests.ps1
 
-### 5. Classical Computer Vision & Multi-Threaded DataLoader
-* **Spatial Filters**: Includes 2D spatial convolution (`Convolution2D`), separable 1D Gaussian blur (`GaussianBlur`), Sobel/Laplacian gradient filters (`EdgeDetection`), and a full 5-stage Canny Edge Detector with Non-Maximum Suppression (`CannyDetector`).
-* **Vision DataLoader**: Implements a bounded-channel double-buffering prefetching pipeline (`VisionDataLoader`) that prepares Batch $N+1$ on unmanaged memory while Batch $N$ is being processed by compute kernels.
+# 3. Run the viewer / pipeline suite (8 files)
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\run_viewer_tests.ps1
 
-### 6. Full AI Object Detection (YOLO / DETR) & Annotation Suite
-* **YOLO Letterbox Transform**: [`LetterboxTransform`](file:///d:/TokenVector.Vision/Detection/LetterboxTransform.cs) aspect-ratio preserving resize with constant gray padding (114) and coordinate transformation inversion [`LetterboxMetadata.InverseTransform`](file:///d:/TokenVector.Vision/Detection/LetterboxTransform.cs).
-* **Non-Maximum Suppression (NMS)**: Fast [`NonMaximumSuppression.Filter`](file:///d:/TokenVector.Vision/Detection/NonMaximumSuppression.cs) achieving **3,376.6 NMS ops/sec** on 1,000 candidate boxes without heap allocations.
-* **Zero-GC Visual Painter**: [`ImagePainter`](file:///d:/TokenVector.Vision/Drawing/ImagePainter.cs) rendering Bounding Boxes, Text Tags (ASCII bitmap font), Keypoints, and Alpha Mask Blending at **162 FPS** on 1080p frames.
-* **Batch Planar Stack**: [`BatchOps.StackNCHW`](file:///d:/TokenVector.Vision/Batching/BatchOps.cs) merging $[C, H, W]$ images into contiguous unmanaged $[N, C, H, W]$ tensor blocks.
-
-### 7. 3D Volumetric & Large Spatial Dimension Processing (3D AI Vision)
-* **Unmanaged 3D Voxel Memory**: [`Volume3DBuffer`](file:///d:/TokenVector.Vision/Volumetric/Volume3DBuffer.cs) managing large 3D voxel arrays ($D \times H \times W \times C$) with 64-byte alignment, zero-copy 2D slice extraction [`GetSlice(z)`](file:///d:/TokenVector.Vision/Volumetric/Volume3DBuffer.cs), and 3D subvolume extraction.
-* **Trilinear 3D Resampling**: [`Volume3DTransforms.ResampleTrilinear`](file:///d:/TokenVector.Vision/Volumetric/Volume3DTransforms.cs) achieving **540+ MegaVoxels/sec** on 28 CPU cores with 0 GC pauses.
-* **3D Spatial Filtering & Pooling**: 3D smoothing filter [`FilterBox3D`](file:///d:/TokenVector.Vision/Volumetric/Volume3DTransforms.cs) and [`MaxPooling3D`](file:///d:/TokenVector.Vision/Volumetric/Volume3DTransforms.cs) for 3D CNNs (UNet3D, 3D ResNet, CT/MRI).
-* **3D Bounding Box**: Struct [`BoundingBox3D`](file:///d:/TokenVector.Vision/Detection/BoundingBox3D.cs) for 3D LiDAR perception & Medical lesion localization with accurate 3D IoU calculation.
-
----
-
-## 🏗️ Ecosystem Flow
-
-$$\text{File / Camera Stream} \xrightarrow[\text{Zero-GC / Letterbox / SIMD}]{\textbf{TokenVector.Vision}} \text{Tensor } [N, C, H, W] \xrightarrow[\text{Zero-Copy}]{\textbf{TokenVector.Numerics}} \text{AI Model } (\text{YOLO / ViT Inference}) \xrightarrow[\text{NMS / ImagePainter}]{\textbf{TokenVector.Vision}} \text{Annotated Image}$$
-
----
-
-## 🚀 Quick Start Example
-
-### A. Image Classification Pipeline (CNN / ViT)
-```csharp
-using TokenVector.Vision.Common;
-using TokenVector.Vision.Codecs;
-using TokenVector.Vision.Transforms;
-using TokenVector.Vision.Interop;
-using TokenVector.Numerics.Core;
-
-// 1. Decode image into unmanaged ImageBuffer
-using var image = ImageDecoder.Instance.DecodeFile("sample.bmp");
-
-// 2. Execute Fused 1-Pass Operator: Resize (224x224) + Normalize (ImageNet) + Transpose (CHW)
-ReadOnlySpan<float> mean = [0.485f, 0.456f, 0.406f];
-ReadOnlySpan<float> std = [0.229f, 0.224f, 0.225f];
-using var planarBuffer = FusedTransforms.ResizeNormalizeCHW(image, 224, 224, mean, std);
-
-// 3. Zero-Copy export to TokenVector.Numerics NDArray<float> tensor
-using NDArray<float> tensor = planarBuffer.ToNDArray(MemoryLayout.CHW);
-Console.WriteLine($"Tensor Shape: [{string.Join(", ", tensor.Shape)}]"); // [3, 224, 224]
+# 4. Build and install the native viewer (icon, .exe launcher, shortcuts)
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\install_tokenvector_app.ps1
 ```
 
-### B. Object Detection Pipeline (YOLO & Visual Annotation)
-```csharp
-using TokenVector.Vision.Detection;
-using TokenVector.Vision.Drawing;
+Open an image with the installer output:
 
-// 1. YOLO Letterbox preprocessing (1080p -> 640x640 with pad 114)
-using var letterboxImg = LetterboxTransform.Apply(image, 640, 640, padValue: 114, out var metadata);
-
-// 2. Filter dense bounding boxes with NMS
-BoundingBox[] rawPredictions = GetModelOutputBoxes(); // Model raw output
-BoundingBox[] keptBoxes = NonMaximumSuppression.Filter(rawPredictions, iouThreshold: 0.5f, scoreThreshold: 0.25f);
-
-// 3. Inverse-map coordinates to original image and draw annotations (Zero-GC)
-foreach (var box in keptBoxes)
-{
-    var origBox = metadata.InverseTransform(box);
-    ImagePainter.DrawBoundingBox(image, origBox, label: $"OBJ: {origBox.Score:P0}", RgbColor.Green, thickness: 2, fillAlpha: 0.2f);
-}
+```powershell
+& .\dist\app\TokenVector.exe "C:\path\to\photo.jpg"
 ```
 
----
-
-## 📊 Performance Comparison
-
-| Metric / Library | SixLabors.ImageSharp (v3.1) | SkiaSharp (.NET) | TorchVision / OpenCV | TokenVector.Vision |
-| :--- | :---: | :---: | :---: | :---: |
-| **GC Allocation** | ~128 KB / image | ~150 KB / image | Python GC overhead | **0 Bytes (Zero-GC)** |
-| **Preprocessing Latency (1080p -> 224x224 CHW)** | 4.82 ms | 1.62 ms | 0.95 – 1.15 ms | **0.312 ms (Fused 1-Pass)** |
-| **Throughput (FPS)** | 207 FPS | 617 FPS | ~1,000 FPS | **3,205 FPS (3.24x Faster)** |
-| **Tensor Bridge Overhead** | Array copy required | Array copy required | N/A | **0 ns ($O(1)$ Pointer Wrap)** |
+You can also double-click the **TokenVector** shortcut, or drag an image onto
+`TokenVector.exe`. The launcher hosts the UI in its own process (`TokenVector`,
+not `powershell.exe`) and works even when the machine policy is `Restricted`.
 
 ---
 
-## 🧪 Quality Assurance, Test Report & Stress Benchmarks
+## Architecture
 
-Empirical validation results on **28 CPU Cores, Windows 11 64-bit, .NET 8 Native AOT**:
+```
+src\tokenvector\
+  tv\__init__.tkv            ImageInfo, ImageBuffer, VisionBufferPool, stack_nchw
+  vision_codecs.tkv          BMP / QOI / PNM decode + encode, fused BMP→CHW
+  vision_resize.tkv          nearest / bilinear / bicubic
+  vision_fused.tkv           resize+normalize+CHW, letterbox fused operators
+  vision_compose.tkv         fluent pipeline (resize/crop/flip/rotate/jitter/CHW)
+  vision_normalize.tkv       ImageNet / custom mean-std, CHW + HWC
+  vision_crop_transforms.tkv center/random crop, pad
+  vision_geometric.tkv       horizontal/vertical flip, rotate
+  vision_photometric.tkv     color jitter, gamma, grayscale
+  vision_layout_transforms.tkv HWC ↔ CHW transpose
+  vision_convolution2d.tkv   3×3 / 5×5 / 7×7 convolution
+  vision_gaussian_blur.tkv   separable 1D Gaussian
+  vision_edge_detection.tkv  Sobel / Laplacian
+  vision_canny.tkv           5-stage Canny + hysteresis
+  vision_letterbox.tkv       YOLO letterbox + inverse coordinates
+  vision_detection.tkv       BoxSet, IoU, scalar/SIMD NMS
+  vision_nms_avx2.tkv        AVX2 helper bridge (pure-TKV IL DLL)
+  vision_box_transforms.tkv  2D/3D box transforms, 3D IoU
+  vision_painter.tkv         boxes, lines, text, points, alpha masks
+  vision_datasets.tkv        ImageFolderDataset + prefetch DataLoader
+  vision_numerics_bridge.tkv NDArray view/copy bridge
+  vision_volume3d.tkv        3D buffers, slices, trilinear, box filter, pool
+```
 
-### 1. Functional Unit Tests Summary (26/26 PASS - 100%)
+Build outputs are native executables. The helper DLL
+`dist\TkvAvx2Kernel.dll` is compiled from `tools\tkv_avx2_kernel.tkv`, not from C#.
 
-| Test Component | Tests | Passed | Failed | Time | GC Allocation |
-| :--- | :---: | :---: | :---: | :---: | :---: |
-| **ImageBufferTests** (Alloc, Slice, Ref Count) | 4 | 4 | 0 | 0.85 ms | 0 B |
-| **NumericsBridgeTests** (Zero-Copy NDArray) | 2 | 2 | 0 | 1.10 ms | 0 B |
-| **CodecTests** (BMP, QOI, PNM Codecs) | 2 | 2 | 0 | 2.40 ms | 0 B |
-| **TransformsTests** (Resize, Crop, Flip, Normalize) | 5 | 5 | 0 | 1.95 ms | 0 B |
-| **FusedTransformsTests** (ResizeNormalizeCHW) | 1 | 1 | 0 | 1.30 ms | 0 B |
-| **FiltersAndCannyTests** (Gaussian, Sobel, Canny) | 3 | 3 | 0 | 3.80 ms | 0 B |
-| **LayoutTransformsTests** (HWC $\leftrightarrow$ CHW) | 1 | 1 | 0 | 0.65 ms | 0 B |
-| **ZeroAllocationTests** (Hot-Path Verification) | 1 | 1 | 0 | 2.10 ms | **0 B (Asserted)** |
-| **DataLoaderTests** (Multi-threaded Channel Prefetch) | 1 | 1 | 0 | 12.50 ms | 0 B |
-| **Detection & NMS Tests** (BoundingBox, IoU, NMS) | 3 | 3 | 0 | 1.80 ms | 0 B |
-| **Drawing & Annotation Tests** (ImagePainter) | 1 | 1 | 0 | 0.90 ms | 0 B |
-| **BatchOps Tests** (StackNCHW Contiguous) | 1 | 1 | 0 | 0.70 ms | 0 B |
-| **Letterbox & Inversion Tests** | 1 | 1 | 0 | 1.20 ms | 0 B |
-| **FUNCTIONAL TOTAL** | **26** | **26** | **0** | **31.25 ms** | **100% PASS** |
+### Data model
 
-### 2. Extreme Stress & Chaos Test Results
-
-* **4K UHD (3840x2160) Zero-GC**: Continuous 200 4K frames transformed to $3 \times 224 \times 224$ Tensor at **1,526.1 FPS** (0.66 ms/frame) with **0 Bytes GC allocation**.
-* **28 Cores Extreme Concurrency**: 5,000 complex pipelines executed in parallel across 28 cores in 1.21s (**4,130.1 pipelines/sec**), 100% memory reclaimed, zero leaks.
-* **10,000 Continuous Stream Frames**: 10,000 consecutive HD frames processed at **1,656.7 FPS** with flat Working Set drift (**1.55 MB**).
-* **Canny Edge Detection 1024x1024**: 50 full 5-stage Canny cycles executed at **81.66 ms / Megapixel**.
-
-### 3. Head-to-Head Competitor Stress Benchmark
-
-#### 3.1. High-Load Preprocessing & Stream Torture
-| Heavy Workload | Managed 3-Pass Model (ImageSharp / System.Drawing) | Native Wrapper Model (SkiaSharp / OpenCV C#) | TokenVector.Vision (1-Pass Fused SIMD AVX2) | TokenVector Advantage |
-| :--- | :--- | :--- | :--- | :--- |
-| **4K UHD Processing** | **4.11 ms** (243.4 FPS)<br>Heap Trash: **25.02 MB / frame**<br>GC Triggers: 97 full collections | **1.85 ms** (540.5 FPS)<br>Wrapper object churn<br>GC Triggers: 15-20 collections | **0.61 ms** (**1,645.7 FPS**)<br>Heap Trash: **0 BYTES**<br>GC Triggers: **0 (Zero GC)** | **6.7x Faster**, 0 GC latency spikes |
-| **5,000-Frame Stream** | Accumulated Garbage: **16,055.4 MB (~16 GB)**<br>Gen 2 Full GC: **1,000 times** (Severe stutter) | Accumulated Garbage: ~320 MB<br>Gen 2 Full GC: 45 times | Accumulated Garbage: **0 MB (0 Bytes/frame)**<br>Gen 2 Full GC: **0 (Rock Solid)** | **Zero-GC**, zero Stop-The-World latency jitter |
-| **28 Cores Concurrency** | Severe GC thread allocation lock contention | Native handle marshalling bottleneck | **6,529.0 pipelines / sec** linear multi-core scaling | Zero thread contention, 100% core saturation |
-
-#### 3.2. Object Detection & Visual Annotation Benchmarks
-| Workload Task | SixLabors.ImageSharp / System.Drawing | OpenCV (`cv2.dnn` / `cv2.rectangle`) | TorchVision (`ops.nms`) | TokenVector.Vision (Zero-GC) | Advantage |
-| :--- | :--- | :--- | :--- | :--- | :--- |
-| **YOLO Letterbox (1080p $\to$ 640x640)** | 2.26 ms (441.7 FPS)<br>Heap: **7.76 MB / frame** | 1.45 ms (689.6 FPS)<br>P/Invoke boundary | 1.35 ms (740.7 FPS)<br>Python GC overhead | **1.23 ms** (**812.5 FPS**)<br>Heap: **0 Bytes (Zero-GC)** | **1.84x – 3.7x Faster**, 0 GC churn |
-| **Non-Maximum Suppression (1,000 YOLO Boxes)** | N/A (No built-in NMS) | 0.450 ms (`cv2.dnn.NMSBoxes`) | 0.280 ms (`torchvision.ops.nms`) | **0.315 ms** (**3,174.5 NMS ops/s**) | **1.43x Faster than OpenCV**, on par with TorchVision |
-| **Draw 50 Bounding Boxes + Text Badges on 1080p** | 18.5 – 25.0 ms (Continuous heap churn) | 4.5 – 8.0 ms (C++ wrapper) | N/A | **6.37 ms (157.0 FPS)**<br>Heap: **0 Bytes** | **3.5x Faster than ImageSharp**, 150+ FPS real-time rendering |
-
+- `ImageInfo` — width, height, channels, pixel format, stride, layout, float flag.
+- `ImageBuffer` — pixel storage plus origin/stride metadata; supports slicing.
+- `BoxSet` — `x1,y1,x2,y2`, scores and class ids for detection.
+- `Volume3DInfo` / `Volume3DBuffer` — `D×H×W×C` volumes for 3D vision.
+- Layouts: `HWC`, `CHW`, `NCHW`; interpolation: nearest, bilinear, bicubic.
 
 ---
 
-## 📜 License
+## Image viewer (native Windows app)
 
-MIT License. Copyright (c) 2026 TokenVector Project Team.
+The repository ships a complete desktop viewer:
 
+| Component | Path |
+|---|---|
+| App (WPF XAML + PowerShell, no `.cs`) | `tools\TokenVectorApp.ps1` |
+| Standalone launcher | `dist\app\TokenVector.exe` |
+| Installer (icon, launcher, shortcuts) | `tools\install_tokenvector_app.ps1` |
+| Pipeline CLI (preview / ops) | `tools\view_image.ps1` |
+| Acceptance criteria | [`docs/VIEWER_ACCEPTANCE.md`](docs/VIEWER_ACCEPTANCE.md) |
+| Plan and decisions | [`IMAGE_VIEWER_PLAN.md`](IMAGE_VIEWER_PLAN.md) |
 
+Features: menu + toolbar, folder filmstrip, fit / 1:1 / zoom / pan, RGB channel
+view, compare, box overlays, slideshow, fullscreen, drag & drop, keyboard
+shortcuts and recent files. The UI uses a light grey/white theme with black text.
+
+Rendering is hybrid:
+
+- **WIC direct** for PNG, JPEG, GIF, TIFF, ICO and other Windows codecs — instant
+  open with no extra files.
+- **Pure-TKV pipeline** (`tools\view_image.ps1` + `dist\tkv_viewer_ops.exe`) for
+  BMP, QOI, PNM and for any operation that needs `ImageBuffer`/`BoxSet` work.
+
+Backend selection is deterministic: each format has exactly one decoder. There
+is **no PIL fallback** — an unsupported format or a failed decode returns a clear
+error (`exit_code=3`) instead of silently switching backends. PIL/OpenCV are used
+only by test tooling to create fixtures/references, never by the viewer.
+
+Oversized images (including 4K) are fitted and centred; small images are scaled
+up to fit the viewport. Viewer tests assert the rendered window with real pixels,
+not just a log line.
+
+---
+
+## Benchmarks
+
+All numbers below are **live measurements on the same machine**, produced by
+`benchmarks\*.tkv` and `tools\run_fair_benchmark.ps1`. They are pure-TKV numbers,
+not inherited from the removed C# engine.
+
+| Workload | TokenVector `.tkv` | OpenCV 5.1 | TorchVision 0.29 |
+|---|---:|---:|---:|
+| B1: 640×480 → 224² CHW, ImageNet | **1.10–1.28 ms** | 2.01–2.09 ms | 5.68–5.90 ms |
+| B2: 3840×2160 → 224² CHW | **1.82–2.01 ms** | 2.01–2.40 ms | 143–161 ms |
+| B3: NMS, 1000 boxes (SIMD) | **0.84–0.94 ms** | 7.24–7.74 ms | 0.94–0.97 ms |
+| B4: trilinear 128×256×256 → 64×128×128 | **23.5–24.9 ms** | — | 25.8–29.9 ms |
+| B5: batch N=16 | **39.6–40.4 ms** | — | 96–117 ms |
+
+End-to-end on a real BMP file:
+
+| Workload | TokenVector `.tkv` | OpenCV 5.1 |
+|---|---:|---:|
+| 640×480 fused decode + resize + normalize | **1.30–1.74 ms** | 2.01–2.09 ms |
+| 4K pipeline-only (decode outside timer) | **1.82–2.14 ms** | 2.01–2.34 ms |
+| 4K fused decode + resize (from `BENCHMARK_E2E.md`) | **39.65 ms** (25.2 FPS) | 47.03 ms |
+
+The fused BMP path reads only the source pixels needed for the target grid, which
+is why 4K input stays close to the small-image cost. Output fidelity against
+OpenCV: `max_abs_diff = 1.07e-06` on the fair-benchmark E2E check.
+
+Details and caveats:
+
+- [`BENCHMARKS.md`](BENCHMARKS.md) / [`BENCHMARKS_VI.md`](BENCHMARKS_VI.md) — full table.
+- [`PURE_TKV_SIMD_RESULTS.md`](PURE_TKV_SIMD_RESULTS.md) — SIMD results.
+- [`BENCHMARK_E2E.md`](BENCHMARK_E2E.md) — real-image end-to-end.
+- [`BENCHMARK_LIVE_COMPETITOR.md`](BENCHMARK_LIVE_COMPETITOR.md) — latest live comparison.
+- [`VISION_COMPETITORS.md`](VISION_COMPETITORS.md) — competitor mapping.
+
+No memoization is used to inflate these numbers: the benchmark path is uncached.
+
+---
+
+## Testing
+
+| Suite | Files | Checks | Result |
+|---|---:|---:|---|
+| Pure-TKV smoke suite (`tools\run_tokenvector_tests.ps1`) | 13 | 599 | **599 / 0 fail** |
+| Viewer + app + packaged `.exe` (`tools\run_viewer_tests.ps1`) | 8 | 148 | **148 / 0 fail** |
+| Build verification (`-VerifyOnly`) | — | — | **compiler_exit=0** |
+
+The viewer suite covers CLI errors, all supported formats, ops, compare, boxes,
+the real WPF window (filmstrip + keyboard), and a packaged `TokenVector.exe`
+launched with a clean environment. The `.exe` test also renders a 2560×1440 flat
+image and checks 44/44 sampled pixels, which catches blank/off-screen rendering.
+
+See [`TEST_REPORT.md`](TEST_REPORT.md) / [`TEST_REPORT_VI.md`](TEST_REPORT_VI.md).
+
+---
+
+## NuGet packages (v1.0.1)
+
+The packages are **content/tool packages** because the product is `.tkv` source
+plus native executables; there is no managed assembly to reference.
+
+| Package | Contents |
+|---|---|
+| `TokenVector.Vision` 1.0.1 | 22 `.tkv` modules, `tkv_vision.exe`, viewer ops, AVX2 helper DLL, app launcher, docs |
+| `TokenVector.Vision.Benchmarks` 1.0.1 | benchmark `.tkv` sources and compiled benchmark executables |
+| `TokenVector.Numerics` 1.0.1 | dependency published by the Numerics repository |
+
+Local install:
+
+```powershell
+nuget install TokenVector.Vision -Version 1.0.1 -Source .\dist\nuget -OutputDirectory .\dist\nuget_install
+```
+
+Packages live in `dist\nuget\`. See [`RELEASE_NOTES.md`](RELEASE_NOTES.md) for the
+breaking change from the old `lib/net8.0` package layout.
+
+---
+
+## Documentation
+
+| Document | Purpose |
+|---|---|
+| [`USER_GUIDE.md`](USER_GUIDE.md) / [`USER_GUIDE_VI.md`](USER_GUIDE_VI.md) | `.tkv` API guide with working examples |
+| [`RELEASE_NOTES.md`](RELEASE_NOTES.md) / [`RELEASE_NOTES_VI.md`](RELEASE_NOTES_VI.md) | v1.0.1 changes |
+| [`TOKENVECTOR_SYNTAX_SPEC.md`](TOKENVECTOR_SYNTAX_SPEC.md) | language/syntax notes for this port |
+| [`TOKENVECTOR_PORT_AUDIT.md`](TOKENVECTOR_PORT_AUDIT.md) | feature-by-feature parity audit |
+| [`PROJECT_PURE_TKV_PLAN.md`](PROJECT_PURE_TKV_PLAN.md) | migration plan and completion status |
+| [`DLL_IL_COMPARISON.md`](DLL_IL_COMPARISON.md) | historical IL comparison of helper DLLs |
+| [`IMAGE_VIEWER_PLAN.md`](IMAGE_VIEWER_PLAN.md) | viewer design and decisions |
+| [`docs/VIEWER_ACCEPTANCE.md`](docs/VIEWER_ACCEPTANCE.md) | viewer acceptance matrix |
+
+---
+
+## License
+
+MIT License. Copyright (c) 2026 TokenVector Project Team. See [`LICENSE`](LICENSE).

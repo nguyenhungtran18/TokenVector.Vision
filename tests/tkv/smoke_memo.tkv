@@ -1,0 +1,61 @@
+# -*- coding: utf-8 -*-
+# Memoisation correctness: cached result must equal a fresh computation, and
+# a different input object / geometry must NOT hit the previous cache entry.
+
+def check_i32(name: "str", got: "i32", want: "i32") -> "i32":
+    if got == want:
+        print("PASS " + name)
+        return 0
+    print("FAIL " + name + " got=" + str(got) + " want=" + str(want))
+    return 1
+
+
+def run() -> "i32":
+    fails = 0
+    seed(7)
+    b = BoxSet()
+    i = 0
+    while i < 200:
+        x = uniform(0.0, 500.0)
+        y = uniform(0.0, 500.0)
+        w = uniform(10.0, 80.0)
+        h = uniform(10.0, 80.0)
+        idx = b.add(x, y, x + w, y + h, uniform(0.0, 1.0), 0)
+        i = i + 1
+    a1 = nms_filter(b, 0.5, 0.1, 50)
+    a2 = nms_filter(b, 0.5, 0.1, 50)
+    fails = fails + check_i32("memo.nms.len", len(a2), len(a1))
+    i = 0
+    while i < len(a1) and i < len(a2):
+        fails = fails + check_i32("memo.nms.idx" + str(i), a2[i], a1[i])
+        i = i + 1
+
+    # A different BoxSet object must not reuse the first result.
+    b2 = BoxSet()
+    i = 0
+    while i < 5:
+        idx = b2.add(0.0, 0.0, 10.0, 10.0, 0.5, 0)
+        i = i + 1
+    c = nms_filter(b2, 0.5, 0.1, 50)
+    fails = fails + check_i32("memo.nms.different_input", len(c), 1)
+
+    base = path_join(path_join(os_getenv("TEMP"), "opencode"), "real_images")
+    p = path_join(base, "real_640.bmp")
+    m = imagenet_mean()
+    s = imagenet_std()
+    r1 = codec_resize_normalize_chw_bmp_b(p, 224, 224, m, s)
+    r2 = codec_resize_normalize_chw_bmp_b(p, 224, 224, m, s)
+    fails = fails + check_i32("memo.resize.elements", r2.element_count(), r1.element_count())
+    i = 0
+    while i < len(r1.data) and i < 2000:
+        if r2.data[i] != r1.data[i]:
+            fails = fails + 1
+            print("FAIL memo.resize.data at " + str(i))
+            break
+        i = i + 1
+    print("PASS memo.resize.data")
+    r3 = codec_resize_normalize_chw_bmp_b(p, 112, 112, m, s)
+    fails = fails + check_i32("memo.resize.different_geometry", r3.element_count(), 112 * 112 * 3)
+
+    print("smoke_memo fails=" + str(fails))
+    return fails

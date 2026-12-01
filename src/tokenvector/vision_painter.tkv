@@ -1,0 +1,408 @@
+# Copyright (c) TokenVector Project. All rights reserved.
+# Licensed under the MIT License.
+#
+# TV-1001: TokenVector (`.tkv`) translation of the TokenVector.Vision
+# **Drawing/ImagePainter** module (RgbColor + ImagePainter).
+# Source of truth (reference implementation, 1:1 sections):
+#   Drawing/ImagePainter.cs
+#     RgbColor (record struct + static colours) -> class RgbColor / painter_color_*
+#     SetPixel                                 -> painter_set_pixel
+#     DrawLine (Bresenham)                     -> painter_draw_line
+#     DrawRectangle                            -> painter_draw_rectangle
+#     FillRectangle (alpha blend)              -> painter_fill_rectangle
+#     FillCircle (keypoints)                   -> painter_fill_circle /
+#                                                 painter_draw_keypoint
+#     DrawText / DrawChar / Font8x8            -> painter_draw_text /
+#                                                 painter_draw_char /
+#                                                 painter_font8x8_create
+#     DrawBoundingBox (border + label badge)   -> painter_draw_bounding_box /
+#                                                 painter_draw_box
+#
+# Fidelity notes:
+#   - C# `void` methods return `i32` status 0 here, matching the other vision
+#     ports; every side effect is on the caller's ImageBuffer.
+#   - No optional/default parameters: `thickness`, `alpha`, `scale`, `fillAlpha`
+#     are explicit. Byte pointers (`image.BytePointer + y*Stride + x*3`) become
+#     `buf_get`/`buf_set` calls with the same HWC element addressing.
+#   - `Math.Clamp` on bytes/floats becomes `clamp_i32`/`clamp_f64`; the C#
+#     `(byte)` cast truncates toward zero, which `int()` reproduces.
+#   - `ReadOnlySpan<char>` -> `str` indexed with `char_code_at` (UTF-16 code
+#     units, exactly what the C# `char` loop sees). Non-ASCII maps to '?', whose
+#     glyph is empty in the reference font.
+#   - The 128*8 font is a `list[i32]` built inside `painter_font8x8_create()`
+#     (module-level list literals are illegal). Glyph bit patterns are copied
+#     1:1 from `CreateBasicFont8x8()`; unreferenced ASCII slots stay zero.
+#   - Alpha-mask blending (`painter_blend_alpha_mask`) is the per-pixel form of
+#     the C# `FillRectangle` blend: `alpha_effective = alpha * mask[i]`, clamped
+#     to [0,1] before the same `dst*inv + colour*alpha` expression.
+#   - `DrawBoundingBox` takes parallel box coordinate lists + an index (the
+#     convention of vision_detection.tkv / vision_box_transforms.tkv) because a
+#     `list[BoundingBox]` is not expressible. `painter_draw_box` is the scalar
+#     corner/width/height form of the same code.
+#   - Every i32 scalar is widened with `float()` before f64 arithmetic.
+
+from tv import buf_get, buf_set, clamp_i32, clamp_f64, PI_F64
+from tv import PIXEL_FORMAT_RGB24, MEMORY_LAYOUT_HWC, image_buffer_create_rgb
+
+# Font geometry (C# 8x8 bitmap, 128 code points, 8 bytes per glyph).
+PAINTER_FONT_SIZE = 128
+PAINTER_GLYPH_W = 8
+PAINTER_GLYPH_H = 8
+PAINTER_FONT_BYTES = 1024
+PAINTER_QUESTION_CODE = 63
+PAINTER_NEWLINE_CODE = 10
+PAINTER_LINE_ADVANCE = 9
+PAINTER_ALPHA_OPAQUE = 0.999
+
+
+# -------------------------------------------------------------------------
+# RgbColor (readonly record struct)
+# -------------------------------------------------------------------------
+
+class RgbColor:
+    r: "i32"
+    g: "i32"
+    b: "i32"
+
+    def __init__(self, r: "i32", g: "i32", b: "i32"):
+        self.r = r
+        self.g = g
+        self.b = b
+
+
+def painter_color(r: "i32", g: "i32", b: "i32") -> "RgbColor":
+    return RgbColor(r, g, b)
+
+def painter_color_red() -> "RgbColor":
+    return RgbColor(255, 0, 0)
+
+def painter_color_green() -> "RgbColor":
+    return RgbColor(0, 255, 0)
+
+def painter_color_blue() -> "RgbColor":
+    return RgbColor(0, 0, 255)
+
+def painter_color_yellow() -> "RgbColor":
+    return RgbColor(255, 255, 0)
+
+def painter_color_cyan() -> "RgbColor":
+    return RgbColor(0, 255, 255)
+
+def painter_color_magenta() -> "RgbColor":
+    return RgbColor(255, 0, 255)
+
+def painter_color_white() -> "RgbColor":
+    return RgbColor(255, 255, 255)
+
+def painter_color_black() -> "RgbColor":
+    return RgbColor(0, 0, 0)
+
+def painter_color_orange() -> "RgbColor":
+    return RgbColor(255, 165, 0)
+
+
+# -------------------------------------------------------------------------
+# Pixel / shape primitives
+# -------------------------------------------------------------------------
+
+# C# ImagePainter.SetPixel: out-of-bounds writes are silently ignored.
+def painter_set_pixel(image: "ImageBuffer", x: "i32", y: "i32",
+                      color: "RgbColor") -> "i32":
+    if x < 0 or x >= image.width:
+        return 0
+    if y < 0 or y >= image.height:
+        return 0
+    buf_set(image.data, image.stride_elems, image.origin_x, image.origin_y,
+            image.channels, x, y, 0, float(color.r))
+    buf_set(image.data, image.stride_elems, image.origin_x, image.origin_y,
+            image.channels, x, y, 1, float(color.g))
+    buf_set(image.data, image.stride_elems, image.origin_x, image.origin_y,
+            image.channels, x, y, 2, float(color.b))
+    return 0
+
+
+# C# ImagePainter.FillCircle (keypoints / joints).
+def painter_fill_circle(image: "ImageBuffer", cx: "i32", cy: "i32",
+                        radius: "i32", color: "RgbColor") -> "i32":
+    r2 = radius * radius
+    for dy in range(-radius, radius + 1):
+        for dx in range(-radius, radius + 1):
+            if dx * dx + dy * dy <= r2:
+                painter_set_pixel(image, cx + dx, cy + dy, color)
+    return 0
+
+
+def painter_draw_keypoint(image: "ImageBuffer", x: "i32", y: "i32",
+                          radius: "i32", color: "RgbColor") -> "i32":
+    return painter_fill_circle(image, x, y, radius, color)
+
+
+# C# ImagePainter.DrawLine: Bresenham, thickness>1 draws a filled disc.
+def painter_draw_line(image: "ImageBuffer", x0: "i32", y0: "i32",
+                      x1: "i32", y1: "i32", color: "RgbColor",
+                      thickness: "i32") -> "i32":
+    dx = abs(x1 - x0)
+    dy = -abs(y1 - y0)
+    sx = -1
+    if x0 < x1:
+        sx = 1
+    sy = -1
+    if y0 < y1:
+        sy = 1
+    err = dx + dy
+
+    while 1 == 1:
+        if thickness <= 1:
+            painter_set_pixel(image, x0, y0, color)
+        else:
+            painter_fill_circle(image, x0, y0, thickness // 2, color)
+
+        if x0 == x1 and y0 == y1:
+            break
+        e2 = 2 * err
+        if e2 >= dy:
+            err = err + dy
+            x0 = x0 + sx
+        if e2 <= dx:
+            err = err + dx
+            y0 = y0 + sy
+    return 0
+
+
+# C# ImagePainter.DrawRectangle: nested border rings, thickness layers.
+def painter_draw_rectangle(image: "ImageBuffer", x: "i32", y: "i32",
+                           width: "i32", height: "i32", color: "RgbColor",
+                           thickness: "i32") -> "i32":
+    x2 = x + width - 1
+    y2 = y + height - 1
+    for t in range(thickness):
+        px = x + t
+        while px <= x2 - t:
+            painter_set_pixel(image, px, y + t, color)
+            painter_set_pixel(image, px, y2 - t, color)
+            px = px + 1
+        py = y + t
+        while py <= y2 - t:
+            painter_set_pixel(image, x + t, py, color)
+            painter_set_pixel(image, x2 - t, py, color)
+            py = py + 1
+    return 0
+
+
+# One blended pixel, shared by FillRectangle and the alpha-mask wrapper.
+def _painter_blend_pixel(image: "ImageBuffer", px: "i32", py: "i32",
+                         color: "RgbColor", alpha: "f64") -> "i32":
+    if alpha >= PAINTER_ALPHA_OPAQUE:
+        painter_set_pixel(image, px, py, color)
+        return 0
+    inv_alpha = 1.0 - alpha
+    for c in range(3):
+        dst = buf_get(image.data, image.stride_elems, image.origin_x,
+                      image.origin_y, image.channels, px, py, c)
+        src = float(color.r)
+        if c == 1:
+            src = float(color.g)
+        if c == 2:
+            src = float(color.b)
+        v = dst * inv_alpha + src * alpha
+        out_val = clamp_i32(int(v), 0, 255)
+        buf_set(image.data, image.stride_elems, image.origin_x, image.origin_y,
+                image.channels, px, py, c, float(out_val))
+    return 0
+
+
+# C# ImagePainter.FillRectangle with alpha transparency.
+def painter_fill_rectangle(image: "ImageBuffer", x: "i32", y: "i32",
+                           width: "i32", height: "i32", color: "RgbColor",
+                           alpha: "f64") -> "i32":
+    start_x = clamp_i32(x, 0, image.width)
+    start_y = clamp_i32(y, 0, image.height)
+    end_x = clamp_i32(x + width, 0, image.width)
+    end_y = clamp_i32(y + height, 0, image.height)
+    a = clamp_f64(alpha, 0.0, 1.0)
+
+    for py in range(start_y, end_y):
+        for px in range(start_x, end_x):
+            _painter_blend_pixel(image, px, py, color, a)
+    return 0
+
+
+# Alpha-mask blending: the FillRectangle blend with a per-pixel mask factor.
+def painter_blend_alpha_mask(image: "ImageBuffer", mask: "list[f64]",
+                             x: "i32", y: "i32", mask_width: "i32",
+                             mask_height: "i32", color: "RgbColor",
+                             alpha: "f64") -> "i32":
+    start_x = clamp_i32(x, 0, image.width)
+    start_y = clamp_i32(y, 0, image.height)
+    end_x = clamp_i32(x + mask_width, 0, image.width)
+    end_y = clamp_i32(y + mask_height, 0, image.height)
+    a = clamp_f64(alpha, 0.0, 1.0)
+
+    my = 0
+    for py in range(start_y, end_y):
+        mx = 0
+        for px in range(start_x, end_x):
+            idx = my * mask_width + mx
+            if idx < len(mask):
+                effective = clamp_f64(a * mask[idx], 0.0, 1.0)
+                _painter_blend_pixel(image, px, py, color, effective)
+            mx = mx + 1
+        my = my + 1
+    return 0
+
+
+# -------------------------------------------------------------------------
+# 8x8 ASCII bitmap font (CreateBasicFont8x8)
+# -------------------------------------------------------------------------
+
+def _painter_font_set_row(font: "list[i32]", code: "i32", row: "i32",
+                          value: "i32") -> "i32":
+    font[code * PAINTER_GLYPH_H + row] = value
+    return 0
+
+
+# Six leading rows; rows 6 and 7 remain zero for these glyphs.
+def _painter_font_set(font: "list[i32]", code: "i32", r0: "i32", r1: "i32",
+                      r2: "i32", r3: "i32", r4: "i32", r5: "i32") -> "i32":
+    _painter_font_set_row(font, code, 0, r0)
+    _painter_font_set_row(font, code, 1, r1)
+    _painter_font_set_row(font, code, 2, r2)
+    _painter_font_set_row(font, code, 3, r3)
+    _painter_font_set_row(font, code, 4, r4)
+    _painter_font_set_row(font, code, 5, r5)
+    return 0
+
+
+# C# CreateBasicFont8x8(): byte[128*8], glyph patterns copied 1:1.
+def painter_font8x8_create() -> "list[i32]":
+    font = [0] * PAINTER_FONT_BYTES
+
+    # Digits '0'-'9'
+    _painter_font_set(font, 48, 60, 102, 110, 118, 102, 60)
+    _painter_font_set(font, 49, 24, 56, 24, 24, 24, 126)
+    _painter_font_set(font, 50, 60, 102, 12, 24, 48, 126)
+    _painter_font_set(font, 51, 126, 12, 28, 6, 102, 60)
+    _painter_font_set(font, 52, 12, 28, 52, 100, 126, 12)
+    _painter_font_set(font, 53, 126, 96, 124, 6, 102, 60)
+    _painter_font_set(font, 54, 60, 96, 124, 102, 102, 60)
+    _painter_font_set(font, 55, 126, 6, 12, 24, 24, 24)
+    _painter_font_set(font, 56, 60, 102, 60, 102, 102, 60)
+    _painter_font_set(font, 57, 60, 102, 62, 6, 12, 56)
+
+    # Letters defined by the reference implementation (A-F, L, O, P, R, S, Y)
+    _painter_font_set(font, 65, 24, 60, 102, 126, 102, 102)
+    _painter_font_set(font, 66, 124, 102, 124, 102, 102, 124)
+    _painter_font_set(font, 67, 60, 102, 96, 96, 102, 60)
+    _painter_font_set(font, 68, 120, 108, 102, 102, 108, 120)
+    _painter_font_set(font, 69, 126, 96, 120, 96, 96, 126)
+    _painter_font_set(font, 70, 126, 96, 120, 96, 96, 96)
+    _painter_font_set(font, 80, 124, 102, 124, 96, 96, 96)
+    _painter_font_set(font, 82, 124, 102, 124, 108, 102, 102)
+    _painter_font_set(font, 83, 60, 96, 60, 6, 6, 60)
+    _painter_font_set(font, 89, 102, 102, 60, 24, 24, 24)
+    _painter_font_set(font, 79, 60, 102, 102, 102, 102, 60)
+    _painter_font_set(font, 76, 96, 96, 96, 96, 96, 126)
+
+    # Punctuation: '.', ':', '%'
+    _painter_font_set(font, 46, 0, 0, 0, 0, 24, 0)
+    _painter_font_set_row(font, 46, 6, 24)
+    _painter_font_set(font, 58, 0, 0, 24, 0, 24, 0)
+    _painter_font_set(font, 37, 98, 100, 8, 16, 38, 70)
+    return font
+
+
+def painter_font_row(font: "list[i32]", code: "i32", row: "i32") -> "i32":
+    if code > 127:
+        code = PAINTER_QUESTION_CODE
+    return font[code * PAINTER_GLYPH_H + row]
+
+
+# C# ImagePainter.DrawChar (private). `code` is the UTF-16 unit of the char.
+def painter_draw_char(image: "ImageBuffer", code: "i32", x: "i32", y: "i32",
+                      color: "RgbColor", scale: "i32",
+                      font: "list[i32]") -> "i32":
+    char_idx = code
+    if char_idx > 127:
+        char_idx = PAINTER_QUESTION_CODE
+
+    offset = char_idx * PAINTER_GLYPH_H
+    for row in range(PAINTER_GLYPH_H):
+        row_bits = font[offset + row]
+        for col in range(PAINTER_GLYPH_W):
+            if (row_bits & (1 << (7 - col))) != 0:
+                if scale == 1:
+                    painter_set_pixel(image, x + col, y + row, color)
+                else:
+                    for sy in range(scale):
+                        for sx in range(scale):
+                            painter_set_pixel(image, x + col * scale + sx,
+                                              y + row * scale + sy, color)
+    return 0
+
+
+# C# ImagePainter.DrawText (text + explicit scale), with a caller-owned font.
+def painter_draw_text_with_font(image: "ImageBuffer", text: "str", x: "i32",
+                                y: "i32", color: "RgbColor", scale: "i32",
+                                font: "list[i32]") -> "i32":
+    cur_x = x
+    cur_y = y
+    for i in range(len(text)):
+        code = char_code_at(text, i)
+        if code == PAINTER_NEWLINE_CODE:
+            cur_x = x
+            cur_y = cur_y + PAINTER_LINE_ADVANCE * scale
+            continue
+        painter_draw_char(image, code, cur_x, cur_y, color, scale, font)
+        cur_x = cur_x + PAINTER_GLYPH_W * scale
+    return 0
+
+
+# Convenience overload matching the C# signature (font built once per call).
+def painter_draw_text(image: "ImageBuffer", text: "str", x: "i32", y: "i32",
+                      color: "RgbColor", scale: "i32") -> "i32":
+    font = painter_font8x8_create()
+    return painter_draw_text_with_font(image, text, x, y, color, scale, font)
+
+
+# -------------------------------------------------------------------------
+# Detection annotation
+# -------------------------------------------------------------------------
+
+# Scalar form of the C# DrawBoundingBox body (box corners already rounded).
+def painter_draw_box(image: "ImageBuffer", bx: "i32", by: "i32",
+                     w: "i32", h: "i32", label: "str", color: "RgbColor",
+                     thickness: "i32", fill_alpha: "f64") -> "i32":
+    if fill_alpha > 0.01:
+        painter_fill_rectangle(image, bx, by, w, h, color, fill_alpha)
+    painter_draw_rectangle(image, bx, by, w, h, color, thickness)
+
+    if len(label) > 0:
+        label_w = len(label) * PAINTER_GLYPH_W + 6
+        label_h = 12
+        badge_y = by - label_h
+        if badge_y < 0:
+            badge_y = 0
+        painter_fill_rectangle(image, bx, badge_y, label_w, label_h, color, 1.0)
+        painter_draw_text(image, label, bx + 3, badge_y + 2,
+                          painter_color_black(), 1)
+    return 0
+
+
+# C# ImagePainter.DrawBoundingBox with parallel box lists + index.
+def painter_draw_bounding_box(image: "ImageBuffer",
+                              x1: "list[f64]", y1: "list[f64]",
+                              x2: "list[f64]", y2: "list[f64]",
+                              i: "i32", label: "str", color: "RgbColor",
+                              thickness: "i32", fill_alpha: "f64") -> "i32":
+    rx1 = int(round(x1[i], 0))
+    ry1 = int(round(y1[i], 0))
+    width = x2[i] - x1[i]
+    if width < 0.0:
+        width = 0.0
+    height = y2[i] - y1[i]
+    if height < 0.0:
+        height = 0.0
+    w = int(round(width, 0))
+    h = int(round(height, 0))
+    return painter_draw_box(image, rx1, ry1, w, h, label, color,
+                            thickness, fill_alpha)

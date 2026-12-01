@@ -1,0 +1,192 @@
+# -*- coding: utf-8 -*-
+# HEAD-TO-HEAD COMPETITOR COMPARISON - TokenVector (.tkv) edition
+#
+# MACHINE REALITY: this machine has no Python/PyTorch/TorchVision installed,
+# so the competitor cannot be executed here. This program therefore measures
+# TokenVector .tkv LIVE and compares it against the documented baselines in
+# BENCHMARKS.md section 2 (measured earlier on the same class of workload with
+# PyTorch 2.14 / TorchVision 0.29 on Windows 11, 28 cores).
+#
+# Every competitor number below is a REFERENCE CONSTANT, not a live result.
+# The report clearly labels measured vs documented values and the ratio.
+# A ratio > 1.0 means TokenVector .tkv is faster than the reference;
+# a ratio < 1.0 means it is slower (the .tkv port uses f64 lists and scalar
+# loops, not the AVX2/unmanaged zero-GC path of the original C# engine).
+#
+# Workloads are identical to benchmarks\torchvision_benchmark.tkv.
+
+from tv import image_buffer_create_rgb, image_buffer_create_float32_chw
+from tv import image_buffer_create_float32_nchw, buf_fill
+from tv import stack_nchw_into, MEMORY_LAYOUT_CHW
+from vision_fused import resize_normalize_chw
+from vision_normalize import imagenet_mean, imagenet_std
+from vision_detection import BoxSet, nms_filter, nms_filter_simd
+from vision_nms_avx2 import nms_filter_avx2
+from vision_volume3d import vol3d_create_float32, vol3d_fill_float
+from vision_volume3d import vol3d_resample_trilinear_into
+
+# Documented competitor references (milliseconds), BENCHMARKS.md section 2.
+REF_TORCH_2D_MS = 2.077
+REF_TORCH_4K_MS = 20.124
+REF_TORCH_NMS_MS = 0.9982
+REF_TORCH_3D_MS = 3.950
+# Batch reference is for N=128; this program measures N=16, so the reference
+# is linearly scaled (205.46 / 8) and marked as ESTIMATED in the output.
+REF_TORCH_BATCH_N128_MS = 205.46
+REF_BATCH_SCALE = 8.0
+
+
+def row(name: "str", ref_ms: "f64", tkv_ms: "f64", ref_label: "str") -> "i32":
+    ratio = ref_ms / tkv_ms
+    verdict = "TKV slower"
+    if ratio > 1.0:
+        verdict = "TKV faster"
+    print(f"  {name}")
+    print(f"    TorchVision ({ref_label}) : {ref_ms:.4f} ms")
+    print(f"    TokenVector .tkv (LIVE)  : {tkv_ms:.4f} ms")
+    print(f"    Reference / TKV          : {ratio:.2f}x  ({verdict})")
+    return 0
+
+
+def run() -> "i32":
+    print("=" * 100)
+    print(" COMPETITOR COMPARISON: TOKENVECTOR .tkv vs DOCUMENTED TORCHVISION BASELINES")
+    print(" LIVE = measured here by time_perf(); REFERENCE = BENCHMARKS.md section 2")
+    print("=" * 100)
+
+    mean = imagenet_mean()
+    std = imagenet_std()
+
+    # --- 1. standard 2D preprocess ---------------------------------------
+    img = image_buffer_create_rgb(640, 480)
+    buf_fill(img.data, 128.0)
+    dst = image_buffer_create_float32_chw(224, 224, 3)
+    i = 0
+    while i < 50:
+        r = resize_normalize_chw_into(img, dst, 224, 224, mean, std)
+        i = i + 1
+    t0 = time_perf()
+    i = 0
+    while i < 500:
+        r = resize_normalize_chw_into(img, dst, 224, 224, mean, std)
+        i = i + 1
+    t1 = time_perf()
+    ms_2d = (t1 - t0) * 1000.0 / 500.0
+    row("B1  640x480 -> 224x224 CHW ImageNet", REF_TORCH_2D_MS, ms_2d, "ref, v0.29")
+
+    # --- 2. 4K UHD --------------------------------------------------------
+    big = image_buffer_create_rgb(3840, 2160)
+    buf_fill(big.data, 128.0)
+    dst4k = image_buffer_create_float32_chw(224, 224, 3)
+    i = 0
+    while i < 5:
+        r = resize_normalize_chw_into(big, dst4k, 224, 224, mean, std)
+        i = i + 1
+    t0 = time_perf()
+    i = 0
+    while i < 50:
+        r = resize_normalize_chw_into(big, dst4k, 224, 224, mean, std)
+        i = i + 1
+    t1 = time_perf()
+    ms_4k = (t1 - t0) * 1000.0 / 50.0
+    row("B2  3840x2160 -> 224x224 CHW", REF_TORCH_4K_MS, ms_4k, "ref, v0.29")
+
+    # --- 3. NMS 1000 boxes ------------------------------------------------
+    boxes = BoxSet()
+    i = 0
+    while i < 1000:
+        x = uniform(0.0, 500.0)
+        y = uniform(0.0, 500.0)
+        w = uniform(10.0, 100.0)
+        h = uniform(10.0, 100.0)
+        score = uniform(0.0, 1.0)
+        idx = boxes.add(x, y, x + w, y + h, score, 0)
+        i = i + 1
+    i = 0
+    while i < 50:
+        kept = nms_filter(boxes, 0.5, 0.1, 300)
+        i = i + 1
+    t0 = time_perf()
+    i = 0
+    while i < 1000:
+        kept = nms_filter(boxes, 0.5, 0.1, 300)
+        i = i + 1
+    t1 = time_perf()
+    ms_nms = (t1 - t0) * 1000.0 / 1000.0
+    row("B3  NMS scalar, 1000 boxes", REF_TORCH_NMS_MS, ms_nms, "ops.nms ref")
+
+    t0 = time_perf()
+    i = 0
+    while i < 1000:
+        kept = nms_filter_simd(boxes, 0.5, 0.1, 300)
+        i = i + 1
+    t1 = time_perf()
+    ms_nms_simd = (t1 - t0) * 1000.0 / 1000.0
+    row("B3  NMS SIMD pure-TKV, 1000 boxes", REF_TORCH_NMS_MS, ms_nms_simd, "ops.nms ref")
+
+    t0 = time_perf()
+    i = 0
+    while i < 1000:
+        kept = nms_filter_avx2(boxes, 0.5, 0.1, 300)
+        i = i + 1
+    t1 = time_perf()
+    ms_avx = (t1 - t0) * 1000.0 / 1000.0
+    row("B3  NMS AVX2, 1000 boxes", REF_TORCH_NMS_MS, ms_avx, "ops.nms ref")
+
+    # --- 4. trilinear 3D --------------------------------------------------
+    vol = vol3d_create_float32(128, 256, 256, 1)
+    vol3d_fill_float(vol, 1.0)
+    vout = vol3d_create_float32(64, 128, 128, 1)
+    i = 0
+    while i < 5:
+        out = vol3d_resample_trilinear_into(vol, 64, 128, 128, vout)
+        i = i + 1
+    t0 = time_perf()
+    i = 0
+    while i < 30:
+        out = vol3d_resample_trilinear_into(vol, 64, 128, 128, vout)
+        i = i + 1
+    t1 = time_perf()
+    ms_3d = (t1 - t0) * 1000.0 / 30.0
+    row("B4  128x256x256 -> 64x128x128 trilinear", REF_TORCH_3D_MS, ms_3d, "F.interpolate ref")
+
+    # --- 5. batch (N=16, reference scaled from N=128) ---------------------
+    datas = []
+    ws = []
+    hs = []
+    cs = []
+    ls = []
+    b = 0
+    while b < 16:
+        d = []
+        i = 0
+        while i < 3 * 480 * 640:
+            d.append(128.0)
+            i = i + 1
+        datas.append(d)
+        ws.append(640)
+        hs.append(480)
+        cs.append(3)
+        ls.append(MEMORY_LAYOUT_CHW)
+        b = b + 1
+    batch = image_buffer_create_float32_nchw(16, 3, 480, 640)
+    i = 0
+    while i < 3:
+        batch = stack_nchw_into(datas, ws, hs, cs, ls, batch)
+        i = i + 1
+    t0 = time_perf()
+    i = 0
+    while i < 10:
+        batch = stack_nchw_into(datas, ws, hs, cs, ls, batch)
+        i = i + 1
+    t1 = time_perf()
+    ms_batch = (t1 - t0) * 1000.0 / 10.0
+    ref_batch_16 = REF_TORCH_BATCH_N128_MS / REF_BATCH_SCALE
+    row("B5  batch N=16 (ref scaled from N=128)", ref_batch_16, ms_batch, "ESTIMATED")
+
+    print("=" * 100)
+    print(" NOTE: TKV .tkv uses f64 managed lists + scalar loops. The original C# engine")
+    print(" (AVX2/unmanaged, zero-GC) numbers in BENCHMARKS.md are NOT the same target.")
+    print(" Competitor rows are references, not measurements on this machine.")
+    print("=" * 100)
+    return 0

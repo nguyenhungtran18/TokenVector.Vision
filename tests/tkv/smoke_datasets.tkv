@@ -1,0 +1,58 @@
+# -*- coding: utf-8 -*-
+# TokenVector.Vision -> .tkv port: Datasets / VisionDataLoader smoke test.
+# Exit code 0 = all checks passed.
+# Creates a temporary ImageFolder tree under %TEMP%.
+
+def check_i32(name: "str", got: "i32", want: "i32") -> "i32":
+    if got == want:
+        print("PASS " + name)
+        return 0
+    print("FAIL " + name + " got=" + str(got) + " want=" + str(want))
+    return 1
+
+
+def run() -> "i32":
+    fails = 0
+
+    root = path_join(os_getenv("TEMP"), "tkv_vision_ds_smoke_" + str(now_ms()))
+    rc = os_mkdir(root)
+    fails = fails + check_i32("mkdir.root", rc, 1)
+    cat_dir = path_join(root, "cat")
+    dog_dir = path_join(root, "dog")
+    os_mkdir(cat_dir)
+    os_mkdir(dog_dir)
+    path_write_text(path_join(cat_dir, "a.ppm"), "sample")
+    path_write_text(path_join(cat_dir, "b.ppm"), "sample")
+    path_write_text(path_join(dog_dir, "c.ppm"), "sample")
+
+    ds = dataset_create(root, TRANSFORM_NONE, 0, 0)
+    n = dataset_count(ds)
+    fails = fails + check_i32("dataset.count", n, 3)
+    fails = fails + check_i32("dataset.classes", len(ds.classes), 2)
+    p = dataset_sample_path(ds, 0)
+    fails = fails + check_i32("dataset.sample_path", len(p) > 0, 1)
+    lab = dataset_sample_label(ds, 0)
+    fails = fails + check_i32("dataset.label_range", lab >= 0 and lab < 2, 1)
+
+    loader = loader_create(ds, 2, 0, 1, 1, 8, 8, -1)
+    fails = fails + check_i32("loader.has_next", loader_has_next(loader), 1)
+    img = image_buffer_create_rgb(4, 4)
+    buf_fill(img.data, 128.0)
+    i = 0
+    while i < n:
+        loader_submit_decoded(loader, i, img)
+        i = i + 1
+    batch = loader_take_batch(loader)
+    fails = fails + check_i32("loader.batch_size", batch.batch_size, 2)
+    fails = fails + check_i32("loader.batch.channels", batch.channels, 3)
+    fails = fails + check_i32("loader.batch.h", batch.height, 8)
+    fails = fails + check_i32("loader.batch.w", batch.width, 8)
+    fails = fails + check_i32("loader.batch.elements", len(batch.images), 384)
+    fails = fails + check_i32("loader.dispose", loader_dispose(loader), 0)
+
+    os_remove(path_join(cat_dir, "a.ppm"))
+    os_remove(path_join(cat_dir, "b.ppm"))
+    os_remove(path_join(dog_dir, "c.ppm"))
+
+    print("smoke_datasets fails=" + str(fails))
+    return fails

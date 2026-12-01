@@ -1,0 +1,921 @@
+# Copyright (c) TokenVector Project. All rights reserved.
+# Licensed under the MIT License.
+#
+# TV-1001: TokenVector (`.tkv`) translation of the TokenVector.Vision
+# **Datasets/ImageFolderDataset** and **Datasets/VisionDataLoader** modules.
+# Source of truth (reference implementation, 1:1 sections):
+#   Datasets/ImageFolderDataset
+#     SupportedExtensions                  -> dataset_extension_supported
+#     ctor(rootDirectory, transform)       -> dataset_create / dataset_validate_root /
+#                                             dataset_discover_classes / dataset_discover_samples
+#     RootDirectory / Classes / ClassToIdx / Samples / Transform / Count
+#                                          -> ImageFolderDataset fields + dataset_* accessors
+#     GetItem(index)                       -> dataset_get_item / dataset_transform_sample
+#   Datasets/VisionDataLoader
+#     ctor(dataset, batchSize, shuffle, dropLast, prefetchCount, targetWidth, targetHeight)
+#                                          -> loader_create / loader_shuffle_indices
+#     GetBatchesAsync                      -> loader_prefetch_next + loader_take_batch
+#     ProduceBatchesAsync                  -> loader_produce_batch
+#     Parallel.For batch decode + fused resize/normalize/transpose
+#                                          -> loader_fused_slot / loader_copy_slot
+#     DisposeAsync                         -> loader_dispose
+#
+# Fidelity notes:
+#   - `System.Threading.Channels.Channel` has no TV-1001 counterpart, and
+#     `thread_spawn` accepts only a top-level function NAME (no arguments), so a
+#     per-loader producer task cannot be started with the language primitives.
+#     The bounded double-buffer is therefore exposed as a DETERMINISTIC PREFETCH
+#     STEP API, not as asynchronous channel semantics: the loader owns two flat
+#     slots (`slot0_images`/`slot1_images`, `slot0_labels`/`slot1_labels`,
+#     `slot0_size`/`slot1_size`, `slot0_index`/`slot1_index`) plus `front_ready`,
+#     `back_filled` and `front_slot`. `loader_prefetch_next` fills the inactive
+#     ("back") slot only when it is empty and batches remain (the
+#     `BoundedChannelFullMode.Wait` analogue); `loader_take_batch` rotates the
+#     back slot to the front and returns a private copy, so the consumer owns
+#     its batch exactly as it owns a dequeued NDArray tuple. The result is the
+#     same "prepare batch N+1 while N is consumed" ordering, but there is NO
+#     background thread, NO cancellation token and NO true channel blocking.
+#     Slot storage is mutated IN PLACE: the original tkvc v1.0.0 CIL emitter
+#     threw `TkvInt.ToI32` OverflowException on `list[list[...]]` indexed
+#     assignment. That compiler bug was fixed on 2026-11-29 (see
+#     `compiler_bootstrap/compiler/il_codegen.tkv`); the flat two-slot layout
+#     is retained because it keeps the double-buffer ordering explicit.
+#   - `NDArray<float>/NDArray<int>` -> parallel `list[f64]` / `list[i32]` in a
+#     `VisionBatch` record with scalar shape fields. One batch is laid out
+#     contiguously as [N, C=3, H, W], index `i * 3*H*W + c*H*W + y*W + x`,
+#     matching `imagesPtr + i * singleImageElements` in the C# producer.
+#   - `ImageDecoder.Instance.DecodeFile(path)` is NOT called: a separate agent's
+#     `vision_codecs.tkv` may provide `codec_decode_file`, and this module must
+#     compile without it. Contract: call `loader_submit_decoded` (or
+#     `loader_submit_data`) for EVERY sample index before requesting batches;
+#     the loader raises `ValueError` if a submitted buffer is missing.
+#     `dataset_get_item` likewise takes the already-decoded `ImageBuffer` from
+#     its caller instead of decoding the path itself.
+#   - `ComposePipeline? Transform` becomes an enumerated scalar
+#     (`TRANSFORM_NONE` / `_CENTER_CROP` / `_NORMALIZE_CHW` /
+#     `_CROP_NORMALIZE_CHW`) plus crop width/height. Arbitrary transform chains
+#     and object references cannot cross a module boundary in TV-1001; these
+#     four cases are the pipeline shapes the C# loader actually drives.
+#   - `os_list_files` is `Directory.GetFiles(path)` (verified in the compiler
+#     source): it returns FILES ONLY, and TV-1001 has no
+#     `Directory.GetDirectories` / `os.listdir` builtin. Directory entries are
+#     therefore obtained with `proc_run("cmd.exe", "/c dir /b /ad ... > tmp")`
+#     into a hashed temp file under %TEMP%, read with `read_file`, filtered by
+#     `path_isdir`, and deleted with `os_remove`. This is Windows-only (the
+#     target platform) and omits hidden/system folders that C#
+#     `GetDirectories` would include. File enumeration uses `os_list_files`
+#     plus the same directory recursion. `StringComparer.Ordinal` ordering is
+#     approximated by `sorted` (runtime string ordering).
+#   - `Random.Shared.Shuffle` -> in-place Fisher-Yates with `seed`/`randint`.
+#     `shuffle_seed < 0` leaves the ambient generator untouched; otherwise the
+#     generator is reseeded, mirroring `new Random(seed)` determinism.
+#   - `Parallel.For` over batch slots -> sequential loop. The arithmetic and
+#     the per-sample slot writes are identical; only the OS-level parallelism
+#     is not reproduced.
+#   - AVX2 / `stackalloc` / pointer arithmetic in `ResizeNormalizeCHW` -> the
+#     same scalar bilinear weights, ImageNet mean/std constants and /255 scale,
+#     written into an explicit `list[f64]` slot. `float` casts replace C# float
+#     arithmetic; `int()` plus an explicit negative correction replaces
+#     `MathF.Floor`. Three channels are required by the C# fused path and are
+#     enforced here too.
+#   - `IAsyncDisposable.DisposeAsync` (cancel + await producer) becomes
+#     `loader_dispose`, which invalidates the submitted-sample flags and
+#     disables further prefetching; the lists themselves are left allocated
+#     because clearing several typed list fields in one function also hits the
+#     emitter bug. There is no task to join in the deterministic API.
+#   - Exception types are collapsed to `ValueError` (TV-1001 has no dedicated
+#     DirectoryNotFoundException / ArgumentOutOfRangeException).
+
+from tv import buf_row_base, clamp_i32, max_i32
+from tv import pixel_format_is_float
+
+# --- Constants (Common/PixelFormat, Common/MemoryLayout) --------------------
+DATASET_LAYOUT_HWC = 0
+DATASET_LAYOUT_CHW = 1
+DATASET_PIX_RGB24 = 3
+DATASET_PIX_FLOAT32_PLANAR = 12
+DATASET_BATCH_CHANNELS = 3
+
+# --- Transform kinds (ComposePipeline.Execute) -----------------------------
+TRANSFORM_NONE = 0
+TRANSFORM_CENTER_CROP = 1
+TRANSFORM_NORMALIZE_CHW = 2
+TRANSFORM_CROP_NORMALIZE_CHW = 3
+
+# --- SupportedExtensions (OrdinalIgnoreCase) -------------------------------
+DATASET_EXT_JPG = ".jpg"
+DATASET_EXT_JPEG = ".jpeg"
+DATASET_EXT_PNG = ".png"
+DATASET_EXT_BMP = ".bmp"
+DATASET_EXT_QOI = ".qoi"
+DATASET_EXT_PPM = ".ppm"
+DATASET_EXT_PGM = ".pgm"
+DATASET_EXT_WEBP = ".webp"
+
+
+# =========================================================================
+# ImageFolderDataset
+# =========================================================================
+
+class ImageFolderDataset:
+    root_dir: "str"
+    classes: "list[str]"
+    class_indices: "list[i32]"
+    sample_paths: "list[str]"
+    sample_labels: "list[i32]"
+    transform_kind: "i32"
+    transform_crop_w: "i32"
+    transform_crop_h: "i32"
+
+    def __init__(self, root_dir: "str"):
+        self.root_dir = root_dir
+        self.classes = []
+        self.class_indices = []
+        self.sample_paths = []
+        self.sample_labels = []
+        self.transform_kind = TRANSFORM_NONE
+        self.transform_crop_w = 0
+        self.transform_crop_h = 0
+
+    def count(self) -> "i32":
+        return len(self.sample_paths)
+
+    def class_count(self) -> "i32":
+        return len(self.classes)
+
+    def class_name(self, index: "i32") -> "str":
+        return self.classes[index]
+
+
+# A GetItem / transform result: pixel storage plus explicit shape and label.
+# The parallel-field form mirrors C#'s `(ImageBuffer Image, int Label)` tuple.
+class SampleData:
+    data: "list[f64]"
+    width: "i32"
+    height: "i32"
+    channels: "i32"
+    format: "i32"
+    layout: "i32"
+    stride_elems: "i32"
+    label: "i32"
+
+    def __init__(self):
+        self.data = []
+        self.width = 0
+        self.height = 0
+        self.channels = 0
+        self.format = DATASET_PIX_RGB24
+        self.layout = DATASET_LAYOUT_HWC
+        self.stride_elems = 0
+        self.label = 0
+
+
+def dataset_extension_supported(ext: "str") -> "i32":
+    e = ext.lower()
+    if e == DATASET_EXT_JPG:
+        return 1
+    if e == DATASET_EXT_JPEG:
+        return 1
+    if e == DATASET_EXT_PNG:
+        return 1
+    if e == DATASET_EXT_BMP:
+        return 1
+    if e == DATASET_EXT_QOI:
+        return 1
+    if e == DATASET_EXT_PPM:
+        return 1
+    if e == DATASET_EXT_PGM:
+        return 1
+    if e == DATASET_EXT_WEBP:
+        return 1
+    return 0
+
+
+def dataset_validate_root(root_dir: "str") -> "i32":
+    if len(root_dir.strip()) == 0:
+        raise ValueError("The root directory cannot be empty.")
+    if path_exists(root_dir) == 0:
+        raise ValueError("Dataset directory not found: " + root_dir)
+    if path_isdir(root_dir) == 0:
+        raise ValueError("Dataset directory not found: " + root_dir)
+    return 1
+
+
+# Directory.GetDirectories(path) replacement. `os_list_files` is
+# Directory.GetFiles (files only), so the directory entries come from
+# `cmd.exe /c dir /b /ad`, redirected into a hashed temporary file.
+def dataset_list_subdirs(dir_path: "str") -> "list[str]":
+    tmp_dir = os_getenv("TEMP")
+    if len(tmp_dir) == 0:
+        tmp_dir = path_dirname(dir_path)
+    tmp_file = path_join(tmp_dir, "tkv_dirs_" + md5_hex(dir_path) + ".txt")
+    args = "/c dir /b /ad \"" + dir_path + "\" > \"" + tmp_file + "\""
+    proc_run("cmd.exe", args)
+    txt = read_file(tmp_file)
+    os_remove(tmp_file)
+    lines = txt.split("\n")
+    out = []
+    for i in range(len(lines)):
+        name = lines[i].strip()
+        if len(name) == 0:
+            continue
+        full = path_join(dir_path, name)
+        if path_isdir(full) == 1:
+            out.append(full)
+    return out
+
+
+# Directory.GetFiles(path, "*.*", SearchOption.AllDirectories).
+def dataset_collect_files(dir_path: "str", out_paths: "list[str]") -> "i32":
+    entries = dataset_list_subdirs(dir_path)
+    entries = sorted(entries)
+    for i in range(len(entries)):
+        dataset_collect_files(entries[i], out_paths)
+    files = os_list_files(dir_path)
+    files = sorted(files)
+    for i in range(len(files)):
+        out_paths.append(files[i])
+    return 0
+
+
+# Step 1 of the ctor: Directory.GetDirectories + GetFileName + OrderBy.
+def dataset_discover_classes(ds: "ImageFolderDataset") -> "i32":
+    entries = dataset_list_subdirs(ds.root_dir)
+    entries = sorted(entries)
+    for i in range(len(entries)):
+        p = entries[i]
+        name = path_basename(p)
+        if len(name) == 0:
+            continue
+        ds.classes.append(name)
+        ds.class_indices.append(len(ds.classes) - 1)
+    return 0
+
+
+# Step 2 of the ctor: enumerate and sort files under every class folder.
+def dataset_discover_samples(ds: "ImageFolderDataset") -> "i32":
+    for ci in range(len(ds.classes)):
+        class_path = path_join(ds.root_dir, ds.classes[ci])
+        files = []
+        dataset_collect_files(class_path, files)
+        files = sorted(files)
+        for fi in range(len(files)):
+            f = files[fi]
+            if dataset_extension_supported(path_suffix(f)) == 0:
+                continue
+            ds.sample_paths.append(f)
+            ds.sample_labels.append(ds.class_indices[ci])
+    return 0
+
+
+# C# ctor(rootDirectory, ComposePipeline? transform = null).
+def dataset_create(root_dir: "str", transform_kind: "i32", crop_w: "i32",
+                   crop_h: "i32") -> "ImageFolderDataset":
+    dataset_validate_root(root_dir)
+    ds = ImageFolderDataset(root_dir)
+    ds.transform_kind = transform_kind
+    ds.transform_crop_w = crop_w
+    ds.transform_crop_h = crop_h
+    dataset_discover_classes(ds)
+    dataset_discover_samples(ds)
+    return ds
+
+
+# C# `Transform` property setter.
+def dataset_set_transform(ds: "ImageFolderDataset", kind: "i32",
+                          crop_w: "i32", crop_h: "i32") -> "i32":
+    ds.transform_kind = kind
+    ds.transform_crop_w = crop_w
+    ds.transform_crop_h = crop_h
+    return 0
+
+
+# C# ClassToIdx dictionary lookup; -1 replaces a missing key.
+def dataset_class_index(ds: "ImageFolderDataset", name: "str") -> "i32":
+    for i in range(len(ds.classes)):
+        if ds.classes[i] == name:
+            return i
+    return -1
+
+
+def dataset_check_index(ds: "ImageFolderDataset", index: "i32") -> "i32":
+    if index < 0 or index >= len(ds.sample_paths):
+        raise ValueError("Specified index was outside the bounds of the array.")
+    return 0
+
+
+def dataset_count(ds: "ImageFolderDataset") -> "i32":
+    return len(ds.sample_paths)
+
+
+def dataset_sample_path(ds: "ImageFolderDataset", index: "i32") -> "str":
+    dataset_check_index(ds, index)
+    return ds.sample_paths[index]
+
+
+def dataset_sample_label(ds: "ImageFolderDataset", index: "i32") -> "i32":
+    dataset_check_index(ds, index)
+    return ds.sample_labels[index]
+
+
+# --- Transform pipeline (ComposePipeline.Execute) ---------------------------
+
+def dataset_imagenet_mean() -> "list[f64]":
+    return [0.485, 0.456, 0.406]
+
+
+def dataset_imagenet_std() -> "list[f64]":
+    return [0.229, 0.224, 0.225]
+
+
+def dataset_center_crop_data(data: "list[f64]", w: "i32", h: "i32", c: "i32",
+                             stride: "i32", crop_w: "i32",
+                             crop_h: "i32") -> "list[f64]":
+    if crop_w <= 0 or crop_h <= 0:
+        raise ValueError("Target crop size must be positive.")
+    if crop_w > w or crop_h > h:
+        raise ValueError("Target crop size cannot be larger than input dimensions.")
+    start_x = (w - crop_w) // 2
+    start_y = (h - crop_h) // 2
+    out = []
+    for y in range(crop_h):
+        base = buf_row_base(stride, 0, 0, c, start_y + y) + start_x * c
+        for i in range(crop_w * c):
+            out.append(data[base + i])
+    return out
+
+
+# NormalizeTransform.ImageNet + LayoutTransforms.ToCHW, fused into one pass.
+def dataset_normalize_chw_data(data: "list[f64]", w: "i32", h: "i32", c: "i32",
+                               fmt: "i32", layout: "i32",
+                               stride: "i32") -> "list[f64]":
+    mean = dataset_imagenet_mean()
+    std = dataset_imagenet_std()
+    is_float = pixel_format_is_float(fmt)
+    plane = w * h
+    out = []
+    for ch in range(c):
+        m = mean[ch % 3]
+        inv = 1.0 / std[ch % 3]
+        for y in range(h):
+            for x in range(w):
+                if layout == DATASET_LAYOUT_CHW:
+                    v = data[ch * plane + y * w + x]
+                else:
+                    v = data[y * stride + x * c + ch]
+                if is_float == 0:
+                    v = v / 255.0
+                out.append((v - m) * inv)
+    return out
+
+
+# Copy a returned list into `out.data` element by element: assigning a list
+# local to a typed class field is broken in tkvc v1.0.0.
+def dataset_copy_into_sample(out: "SampleData", values: "list[f64]") -> "i32":
+    for i in range(len(values)):
+        out.data.append(values[i])
+    return 0
+
+
+def dataset_transform_sample(sample: "SampleData", kind: "i32",
+                             crop_w: "i32", crop_h: "i32") -> "SampleData":
+    if kind == TRANSFORM_NONE:
+        return sample
+
+    if kind == TRANSFORM_CENTER_CROP:
+        out = SampleData()
+        out.label = sample.label
+        out.width = crop_w
+        out.height = crop_h
+        out.channels = sample.channels
+        out.format = sample.format
+        out.layout = sample.layout
+        out.stride_elems = crop_w * sample.channels
+        cropped = dataset_center_crop_data(sample.data, sample.width, sample.height,
+                                           sample.channels, sample.stride_elems,
+                                           crop_w, crop_h)
+        dataset_copy_into_sample(out, cropped)
+        return out
+
+    if kind == TRANSFORM_NORMALIZE_CHW:
+        out = SampleData()
+        out.label = sample.label
+        out.width = sample.width
+        out.height = sample.height
+        out.channels = sample.channels
+        out.format = DATASET_PIX_FLOAT32_PLANAR
+        out.layout = DATASET_LAYOUT_CHW
+        out.stride_elems = sample.width
+        normalized = dataset_normalize_chw_data(sample.data, sample.width,
+                                                sample.height, sample.channels,
+                                                sample.format, sample.layout,
+                                                sample.stride_elems)
+        dataset_copy_into_sample(out, normalized)
+        return out
+
+    if kind == TRANSFORM_CROP_NORMALIZE_CHW:
+        cropped = dataset_center_crop_data(sample.data, sample.width, sample.height,
+                                           sample.channels, sample.stride_elems,
+                                           crop_w, crop_h)
+        out = SampleData()
+        out.label = sample.label
+        out.width = crop_w
+        out.height = crop_h
+        out.channels = sample.channels
+        out.format = DATASET_PIX_FLOAT32_PLANAR
+        out.layout = DATASET_LAYOUT_CHW
+        out.stride_elems = crop_w
+        normalized = dataset_normalize_chw_data(cropped, crop_w, crop_h,
+                                                sample.channels, sample.format,
+                                                DATASET_LAYOUT_HWC,
+                                                crop_w * sample.channels)
+        dataset_copy_into_sample(out, normalized)
+        return out
+
+    raise ValueError("Unknown dataset transform kind.")
+
+
+# C# GetItem(int index): (ImageBuffer Image, int Label). `decoded` is supplied
+# by the caller because this module must not depend on vision_codecs.tkv.
+def dataset_get_item(ds: "ImageFolderDataset", index: "i32",
+                     decoded: "ImageBuffer") -> "SampleData":
+    dataset_check_index(ds, index)
+    sample = SampleData()
+    sample.label = ds.sample_labels[index]
+    sample.width = decoded.width
+    sample.height = decoded.height
+    sample.channels = decoded.channels
+    sample.format = decoded.format
+    sample.layout = decoded.layout
+    sample.stride_elems = decoded.stride_elems
+    for i in range(len(decoded.data)):
+        sample.data.append(decoded.data[i])
+    return dataset_transform_sample(sample, ds.transform_kind,
+                                    ds.transform_crop_w, ds.transform_crop_h)
+
+
+# =========================================================================
+# VisionDataLoader - explicit deterministic double-buffer prefetch API
+# =========================================================================
+
+class VisionBatch:
+    images: "list[f64]"
+    labels: "list[i32]"
+    batch_size: "i32"
+    channels: "i32"
+    height: "i32"
+    width: "i32"
+    source_index: "i32"
+
+    def __init__(self):
+        self.images = []
+        self.labels = []
+        self.batch_size = 0
+        self.channels = 0
+        self.height = 0
+        self.width = 0
+        self.source_index = -1
+
+
+class ResizeAxisMap:
+    x0: "list[i32]"
+    x1: "list[i32]"
+    ax: "list[f64]"
+
+    def __init__(self):
+        self.x0 = []
+        self.x1 = []
+        self.ax = []
+
+
+class VisionDataLoader:
+    dataset_root: "str"
+    dataset_count: "i32"
+    dataset_labels: "list[i32]"
+    batch_size: "i32"
+    shuffle: "i32"
+    drop_last: "i32"
+    prefetch_count: "i32"
+    target_width: "i32"
+    target_height: "i32"
+    shuffle_seed: "i32"
+    transform_kind: "i32"
+    transform_crop_w: "i32"
+    transform_crop_h: "i32"
+    indices: "list[i32]"
+    num_batches: "i32"
+    cursor: "i32"
+    is_disposed: "i32"
+    decoded_data: "list[list[f64]]"
+    decoded_w: "list[i32]"
+    decoded_h: "list[i32]"
+    decoded_c: "list[i32]"
+    decoded_fmt: "list[i32]"
+    decoded_layout: "list[i32]"
+    decoded_stride: "list[i32]"
+    decoded_present: "list[i32]"
+    slot0_images: "list[f64]"
+    slot1_images: "list[f64]"
+    slot0_labels: "list[i32]"
+    slot1_labels: "list[i32]"
+    slot0_size: "i32"
+    slot1_size: "i32"
+    slot0_index: "i32"
+    slot1_index: "i32"
+    front_slot: "i32"
+    front_ready: "i32"
+    back_filled: "i32"
+
+    def __init__(self, root: "str", count: "i32"):
+        self.dataset_root = root
+        self.dataset_count = count
+        self.dataset_labels = []
+        self.batch_size = 0
+        self.shuffle = 0
+        self.drop_last = 0
+        self.prefetch_count = 2
+        self.target_width = 0
+        self.target_height = 0
+        self.shuffle_seed = -1
+        self.transform_kind = TRANSFORM_NONE
+        self.transform_crop_w = 0
+        self.transform_crop_h = 0
+        self.indices = []
+        self.num_batches = 0
+        self.cursor = 0
+        self.is_disposed = 0
+        self.decoded_data = []
+        self.decoded_w = []
+        self.decoded_h = []
+        self.decoded_c = []
+        self.decoded_fmt = []
+        self.decoded_layout = []
+        self.decoded_stride = []
+        self.decoded_present = []
+        self.slot0_images = []
+        self.slot1_images = []
+        self.slot0_labels = []
+        self.slot1_labels = []
+        self.slot0_size = 0
+        self.slot1_size = 0
+        self.slot0_index = -1
+        self.slot1_index = -1
+        self.front_slot = 0
+        self.front_ready = 0
+        self.back_filled = 0
+
+    def batch_count(self) -> "i32":
+        return self.num_batches
+
+    def prefetch_limit(self) -> "i32":
+        return self.prefetch_count
+
+
+# C# `Random.Shared.Shuffle(indices)` -> seeded Fisher-Yates.
+def loader_shuffle_indices(indices: "list[i32]", seed_value: "i32") -> "i32":
+    if seed_value >= 0:
+        seed(seed_value)
+    n = len(indices)
+    i = n - 1
+    while i > 0:
+        j = randint(0, i)
+        tmp = indices[i]
+        indices[i] = indices[j]
+        indices[j] = tmp
+        i = i - 1
+    return 0
+
+
+# C# VisionDataLoader ctor. The dataset object is flattened into scalar and
+# parallel-list fields because a class reference cannot be stored in a record.
+def loader_create(dataset: "ImageFolderDataset", batch_size: "i32",
+                  shuffle: "i32", drop_last: "i32", prefetch_count: "i32",
+                  target_width: "i32", target_height: "i32",
+                  shuffle_seed: "i32") -> "VisionDataLoader":
+    if batch_size <= 0:
+        raise ValueError("batchSize must be positive.")
+    n = len(dataset.sample_paths)
+    loader = VisionDataLoader(dataset.root_dir, n)
+    loader.batch_size = batch_size
+    loader.shuffle = shuffle
+    loader.drop_last = drop_last
+    loader.prefetch_count = max_i32(2, prefetch_count)
+    loader.target_width = target_width
+    loader.target_height = target_height
+    loader.shuffle_seed = shuffle_seed
+    loader.transform_kind = dataset.transform_kind
+    loader.transform_crop_w = dataset.transform_crop_w
+    loader.transform_crop_h = dataset.transform_crop_h
+
+    for i in range(n):
+        loader.dataset_labels.append(dataset.sample_labels[i])
+        loader.decoded_data.append([])
+        loader.decoded_w.append(0)
+        loader.decoded_h.append(0)
+        loader.decoded_c.append(0)
+        loader.decoded_fmt.append(DATASET_PIX_RGB24)
+        loader.decoded_layout.append(DATASET_LAYOUT_HWC)
+        loader.decoded_stride.append(0)
+        loader.decoded_present.append(0)
+        loader.indices.append(i)
+
+    if shuffle == 1:
+        loader_shuffle_indices(loader.indices, shuffle_seed)
+
+    num = n // batch_size
+    if drop_last == 0:
+        leftover = n - num * batch_size
+        if leftover > 0:
+            num = num + 1
+    loader.num_batches = num
+
+    # Seed each flat slot with one element so the CIL emitter knows the element
+    # dtype; the slots are resized in place by loader_produce_batch.
+    loader.slot0_images.append(0.0)
+    loader.slot1_images.append(0.0)
+    loader.slot0_labels.append(0)
+    loader.slot1_labels.append(0)
+    return loader
+
+
+# Contract entry point: submit a caller-decoded ImageBuffer for sample `index`.
+def loader_submit_decoded(loader: "VisionDataLoader", index: "i32",
+                          image: "ImageBuffer") -> "i32":
+    if loader.is_disposed == 1:
+        raise ValueError("VisionDataLoader has been disposed.")
+    if index < 0 or index >= loader.dataset_count:
+        raise ValueError("Specified index was outside the bounds of the array.")
+    data = []
+    for i in range(len(image.data)):
+        data.append(image.data[i])
+    loader.decoded_data[index] = data
+    loader.decoded_w[index] = image.width
+    loader.decoded_h[index] = image.height
+    loader.decoded_c[index] = image.channels
+    loader.decoded_fmt[index] = image.format
+    loader.decoded_layout[index] = image.layout
+    loader.decoded_stride[index] = image.stride_elems
+    loader.decoded_present[index] = 1
+    return 0
+
+
+# Flat-data form of the same contract (no ImageBuffer object required).
+def loader_submit_data(loader: "VisionDataLoader", index: "i32",
+                       data: "list[f64]", w: "i32", h: "i32", c: "i32",
+                       fmt: "i32", layout: "i32", stride: "i32") -> "i32":
+    if loader.is_disposed == 1:
+        raise ValueError("VisionDataLoader has been disposed.")
+    if index < 0 or index >= loader.dataset_count:
+        raise ValueError("Specified index was outside the bounds of the array.")
+    copy = []
+    for i in range(len(data)):
+        copy.append(data[i])
+    loader.decoded_data[index] = copy
+    loader.decoded_w[index] = w
+    loader.decoded_h[index] = h
+    loader.decoded_c[index] = c
+    loader.decoded_fmt[index] = fmt
+    loader.decoded_layout[index] = layout
+    loader.decoded_stride[index] = stride
+    loader.decoded_present[index] = 1
+    return 0
+
+
+# `int()` truncates toward zero; add the negative correction for MathF.Floor.
+def loader_floor_i32(v: "f64") -> "i32":
+    iv = int(v)
+    if v < 0.0:
+        if float(iv) > v:
+            iv = iv - 1
+    return iv
+
+
+# C# x0Table / x1Table / axTable precomputation in ResizeNormalizeCHW.
+def loader_resize_x_map(src_w: "i32", dst_w: "i32") -> "ResizeAxisMap":
+    m = ResizeAxisMap()
+    scale = float(src_w) / float(dst_w)
+    for x in range(dst_w):
+        src_x = (float(x) + 0.5) * scale - 0.5
+        x0 = loader_floor_i32(src_x)
+        x1 = x0 + 1
+        ax = src_x - float(x0)
+        m.x0.append(clamp_i32(x0, 0, src_w - 1))
+        m.x1.append(clamp_i32(x1, 0, src_w - 1))
+        m.ax.append(ax)
+    return m
+
+
+# FusedTransforms.ResizeNormalizeCHW, scalar form writing into a batch slot.
+def loader_fused_slot(src: "list[f64]", src_stride: "i32", src_w: "i32",
+                      src_h: "i32", channels: "i32", dst_w: "i32",
+                      dst_h: "i32", dst: "list[f64]",
+                      dst_base: "i32") -> "i32":
+    if src_w <= 0 or src_h <= 0:
+        raise ValueError("Source image dimensions must be positive.")
+    if channels < DATASET_BATCH_CHANNELS:
+        raise ValueError("Fused resize-normalize requires at least 3 channels.")
+    xmap = loader_resize_x_map(src_w, dst_w)
+    mean = dataset_imagenet_mean()
+    std = dataset_imagenet_std()
+    inv0 = 1.0 / std[0]
+    inv1 = 1.0 / std[1]
+    inv2 = 1.0 / std[2]
+    plane = dst_w * dst_h
+    scale_y = float(src_h) / float(dst_h)
+
+    for y in range(dst_h):
+        src_y = (float(y) + 0.5) * scale_y - 0.5
+        y0 = loader_floor_i32(src_y)
+        if y0 < 0:
+            y0 = 0
+        if y0 > src_h - 1:
+            y0 = src_h - 1
+        y1 = y0 + 1
+        if y1 > src_h - 1:
+            y1 = src_h - 1
+        ay = src_y - float(y0)
+        w0 = 1.0 - ay
+        w1 = ay
+        row0 = y0 * src_stride
+        row1 = y1 * src_stride
+        dst_row = y * dst_w
+
+        for x in range(dst_w):
+            i0 = xmap.x0[x] * channels
+            i1 = xmap.x1[x] * channels
+            ax = xmap.ax[x]
+            ax0 = 1.0 - ax
+            w00 = w0 * ax0
+            w10 = w0 * ax
+            w01 = w1 * ax0
+            w11 = w1 * ax
+            r = (src[row0 + i0] * w00) + (src[row0 + i1] * w10) + (src[row1 + i0] * w01) + (src[row1 + i1] * w11)
+            g = (src[row0 + i0 + 1] * w00) + (src[row0 + i1 + 1] * w10) + (src[row1 + i0 + 1] * w01) + (src[row1 + i1 + 1] * w11)
+            b = (src[row0 + i0 + 2] * w00) + (src[row0 + i1 + 2] * w10) + (src[row1 + i0 + 2] * w01) + (src[row1 + i1 + 2] * w11)
+            d = dst_base + dst_row + x
+            dst[d] = (r / 255.0 - mean[0]) * inv0
+            dst[d + plane] = (g / 255.0 - mean[1]) * inv1
+            dst[d + 2 * plane] = (b / 255.0 - mean[2]) * inv2
+    return 0
+
+
+def loader_copy_slot(src: "list[f64]", dst: "list[f64]", base: "i32",
+                     count: "i32") -> "i32":
+    for i in range(count):
+        dst[base + i] = src[i]
+    return 0
+
+
+# C# ProduceBatchesAsync: decode/transform one whole batch into a slot.
+def loader_produce_batch(loader: "VisionDataLoader", batch_index: "i32",
+                         slot: "i32") -> "i32":
+    if loader.is_disposed == 1:
+        raise ValueError("VisionDataLoader has been disposed.")
+    if batch_index < 0 or batch_index >= loader.num_batches:
+        raise ValueError("Batch index was outside the bounds of the array.")
+    if slot < 0 or slot > 1:
+        raise ValueError("Slot index must be 0 or 1.")
+
+    size = loader.batch_size
+    remaining = loader.dataset_count - batch_index * loader.batch_size
+    if size > remaining:
+        size = remaining
+    if size <= 0:
+        return 0
+
+    elems = DATASET_BATCH_CHANNELS * loader.target_height * loader.target_width
+    if slot == 0:
+        images = loader.slot0_images
+        labels = loader.slot0_labels
+    else:
+        images = loader.slot1_images
+        labels = loader.slot1_labels
+
+    total = size * elems
+    while len(images) < total:
+        images.append(0.0)
+    while len(labels) < size:
+        labels.append(0)
+    for i in range(total):
+        images[i] = 0.0
+    for i in range(size):
+        labels[i] = 0
+    if slot == 0:
+        loader.slot0_size = size
+        loader.slot0_index = batch_index
+    else:
+        loader.slot1_size = size
+        loader.slot1_index = batch_index
+
+    for i in range(size):
+        sample_idx = loader.indices[batch_index * loader.batch_size + i]
+        if loader.decoded_present[sample_idx] == 0:
+            raise ValueError("Loader contract: call loader_submit_decoded or loader_submit_data for every sample index before producing batches.")
+        labels[i] = loader.dataset_labels[sample_idx]
+
+        sample = SampleData()
+        sample.label = labels[i]
+        sample.width = loader.decoded_w[sample_idx]
+        sample.height = loader.decoded_h[sample_idx]
+        sample.channels = loader.decoded_c[sample_idx]
+        sample.format = loader.decoded_fmt[sample_idx]
+        sample.layout = loader.decoded_layout[sample_idx]
+        sample.stride_elems = loader.decoded_stride[sample_idx]
+        stored = loader.decoded_data[sample_idx]
+        for k in range(len(stored)):
+            sample.data.append(stored[k])
+        sample = dataset_transform_sample(sample, loader.transform_kind,
+                                          loader.transform_crop_w,
+                                          loader.transform_crop_h)
+
+        base = i * elems
+        if sample.width == loader.target_width and sample.height == loader.target_height and sample.layout == DATASET_LAYOUT_CHW:
+            loader_copy_slot(sample.data, images, base,
+                             sample.channels * loader.target_height * loader.target_width)
+        else:
+            loader_fused_slot(sample.data, sample.stride_elems, sample.width,
+                              sample.height, sample.channels, loader.target_width,
+                              loader.target_height, images, base)
+    return 0
+
+
+# BoundedChannelFullMode.Wait: only fill the back slot when it is empty.
+def loader_prefetch_next(loader: "VisionDataLoader") -> "i32":
+    if loader.is_disposed == 1:
+        raise ValueError("VisionDataLoader has been disposed.")
+    if loader.cursor >= loader.num_batches:
+        return 0
+    back = 1 - loader.front_slot
+    if loader.back_filled == 1:
+        return 0
+    loader_produce_batch(loader, loader.cursor, back)
+    loader.cursor = loader.cursor + 1
+    loader.back_filled = 1
+    return 1
+
+
+def loader_empty_batch() -> "VisionBatch":
+    return VisionBatch()
+
+
+# Rotate the filled back slot to the front, then hand the consumer a private
+# copy (the channel transfers ownership of each NDArray tuple to the reader).
+def loader_take_batch(loader: "VisionDataLoader") -> "VisionBatch":
+    if loader.is_disposed == 1:
+        raise ValueError("VisionDataLoader has been disposed.")
+    if loader.front_ready == 0:
+        if loader.back_filled == 0:
+            if loader_prefetch_next(loader) == 0:
+                return loader_empty_batch()
+        loader.front_slot = 1 - loader.front_slot
+        loader.front_ready = 1
+        loader.back_filled = 0
+
+    slot = loader.front_slot
+    if slot == 0:
+        images = loader.slot0_images
+        labels = loader.slot0_labels
+        size = loader.slot0_size
+        source_index = loader.slot0_index
+    else:
+        images = loader.slot1_images
+        labels = loader.slot1_labels
+        size = loader.slot1_size
+        source_index = loader.slot1_index
+    batch = VisionBatch()
+    for i in range(size * DATASET_BATCH_CHANNELS * loader.target_height * loader.target_width):
+        batch.images.append(images[i])
+    for i in range(size):
+        batch.labels.append(labels[i])
+    batch.batch_size = size
+    batch.source_index = source_index
+    batch.channels = DATASET_BATCH_CHANNELS
+    batch.height = loader.target_height
+    batch.width = loader.target_width
+    loader.front_ready = 0
+    return batch
+
+
+# Reader loop condition: WaitToReadAsync plus pending producer work.
+def loader_has_next(loader: "VisionDataLoader") -> "i32":
+    if loader.is_disposed == 1:
+        return 0
+    if loader.front_ready == 1 or loader.back_filled == 1:
+        return 1
+    if loader.cursor < loader.num_batches:
+        return 1
+    return 0
+
+
+# C# DisposeAsync: cancel the producer and release state. There is no task to
+# await in this deterministic API, so this is a synchronous finalizer.
+def loader_dispose(loader: "VisionDataLoader") -> "i32":
+    if loader.is_disposed == 1:
+        return 0
+    loader.is_disposed = 1
+    for i in range(len(loader.decoded_present)):
+        loader.decoded_present[i] = 0
+    loader.front_ready = 0
+    loader.back_filled = 0
+    loader.cursor = loader.num_batches
+    return 0

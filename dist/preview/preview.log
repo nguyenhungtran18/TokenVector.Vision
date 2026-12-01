@@ -1,0 +1,8 @@
+﻿PASS
+input=C:\Users\Admin\AppData\Local\Temp\tv_cli.bmp
+backend=tkv-bmp
+width=16 height=12 channels=3 format=RGB24 layout=HWC stride=48 dtype=uint8
+channel=all
+output=D:\TokenVector.Vision\dist\preview\preview.html
+preview=D:\TokenVector.Vision\dist\preview\preview.png
+exit_code=0

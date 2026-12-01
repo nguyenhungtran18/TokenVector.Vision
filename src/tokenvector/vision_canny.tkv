@@ -1,0 +1,161 @@
+# Copyright (c) TokenVector Project. All rights reserved.
+# Licensed under the MIT License.
+#
+# TV-1001: TokenVector (`.tkv`) translation of the TokenVector.Vision
+# **Filters/CannyDetector** module.
+# Source of truth (reference implementation, 1:1 sections):
+#   Filters/CannyDetector (sealed class CannyDetector : IVisionFilter)
+#     ctor(low, high, gaussianSigma)   -> canny_validate
+#     LowThreshold/HighThreshold/GaussianSigma -> parameters
+#     Apply(input, output = null)      -> canny_apply
+#
+# Pipeline stages kept in the C# order, each with the same arithmetic:
+#   0. Ensure grayscale (1-channel input is cloned, else GrayscaleTransform)
+#   1. Gaussian smoothing (GaussianBlur with the configured sigma)
+#   2/3. Sobel gradients, magnitude, and 4-way quantised direction
+#   4. Non-maximum suppression, tagging strong (255) / weak (100) candidates
+#   5. Hysteresis: strong pixels plus weak pixels touching a strong 8-neighbour
+#
+# Fidelity notes:
+#   - `NativeMemory.AllocZeroed(w * h)` for the angle map -> a `list[f64]` of
+#     w*h entries, pre-filled with 0, which is what AllocZeroed gives.
+#   - The `try/finally NativeMemory.Free` is dropped: a TV-1001 local list is
+#     released by scope exit.
+#   - The magnitude buffer is Float32 HWC (w, h, 1) as in C#; the NMS buffer is
+#     Grayscale8 (w, h) as in C#.
+#   - The interior loop bounds (1 .. h-2, 1 .. w-2) are preserved, so the
+#     one-pixel border stays at zero exactly as the C# buffers do.
+#   - The strong/weak tagging is `current >= HighThreshold ? 255 : 100`, kept
+#     as a plain `i32` branch rather than a ternary.
+#   - Hysteresis checks the 8-neighbourhood of the *NMS* buffer, not the
+#     output, so weak pixels are decided before any output write. That ordering
+#     is load-bearing and is preserved.
+
+from tv import image_buffer_create, image_buffer_create_float32_hwc, image_buffer_create_grayscale
+from tv import buf_get, buf_set, atan2_f64, PI_F64
+from vision_gaussian_blur import gaussian_blur
+from vision_photometric import grayscale_apply
+
+
+# C# ctor validation.
+def canny_validate(low_threshold: "f64", high_threshold: "f64") -> "i32":
+    if low_threshold < 0.0:
+        raise ValueError("Low threshold must be >= 0.")
+    if high_threshold < low_threshold:
+        raise ValueError("High threshold must be >= low threshold.")
+    return 1
+
+
+# C# Apply(input, output = null)
+def canny_apply(input: "ImageBuffer", low_threshold: "f64", high_threshold: "f64",
+                gaussian_sigma: "f64") -> "ImageBuffer":
+    canny_validate(low_threshold, high_threshold)
+    w = input.width
+    h = input.height
+
+    # Step 0: ensure grayscale
+    if input.channels == 1:
+        gray = input.clone()
+    else:
+        gray = grayscale_apply(input)
+
+    # Step 1: Gaussian smoothing
+    smoothed = gaussian_blur(gray, gaussian_sigma, 0)
+
+    # Step 2/3: magnitude + quantised angle
+    mag = image_buffer_create_float32_hwc(w, h, 1)
+    angle_map = []
+    for i in range(w * h):
+        angle_map.append(0.0)
+
+    for y in range(1, h - 1):
+        for x in range(1, w - 1):
+            gx = -1.0 * buf_get(smoothed.data, smoothed.stride_elems, smoothed.origin_x,
+                                smoothed.origin_y, smoothed.channels, x - 1, y - 1, 0)
+            gx = gx + 1.0 * buf_get(smoothed.data, smoothed.stride_elems, smoothed.origin_x,
+                                    smoothed.origin_y, smoothed.channels, x + 1, y - 1, 0)
+            gx = gx - 2.0 * buf_get(smoothed.data, smoothed.stride_elems, smoothed.origin_x,
+                                    smoothed.origin_y, smoothed.channels, x - 1, y, 0)
+            gx = gx + 2.0 * buf_get(smoothed.data, smoothed.stride_elems, smoothed.origin_x,
+                                    smoothed.origin_y, smoothed.channels, x + 1, y, 0)
+            gx = gx - 1.0 * buf_get(smoothed.data, smoothed.stride_elems, smoothed.origin_x,
+                                    smoothed.origin_y, smoothed.channels, x - 1, y + 1, 0)
+            gx = gx + 1.0 * buf_get(smoothed.data, smoothed.stride_elems, smoothed.origin_x,
+                                    smoothed.origin_y, smoothed.channels, x + 1, y + 1, 0)
+
+            gy = -1.0 * buf_get(smoothed.data, smoothed.stride_elems, smoothed.origin_x,
+                                smoothed.origin_y, smoothed.channels, x - 1, y - 1, 0)
+            gy = gy - 2.0 * buf_get(smoothed.data, smoothed.stride_elems, smoothed.origin_x,
+                                    smoothed.origin_y, smoothed.channels, x, y - 1, 0)
+            gy = gy - 1.0 * buf_get(smoothed.data, smoothed.stride_elems, smoothed.origin_x,
+                                    smoothed.origin_y, smoothed.channels, x + 1, y - 1, 0)
+            gy = gy + 1.0 * buf_get(smoothed.data, smoothed.stride_elems, smoothed.origin_x,
+                                    smoothed.origin_y, smoothed.channels, x - 1, y + 1, 0)
+            gy = gy + 2.0 * buf_get(smoothed.data, smoothed.stride_elems, smoothed.origin_x,
+                                    smoothed.origin_y, smoothed.channels, x, y + 1, 0)
+            gy = gy + 1.0 * buf_get(smoothed.data, smoothed.stride_elems, smoothed.origin_x,
+                                    smoothed.origin_y, smoothed.channels, x + 1, y + 1, 0)
+
+            magnitude = sqrt(gx * gx + gy * gy)
+            buf_set(mag.data, mag.stride_elems, 0, 0, 1, x, y, 0, magnitude)
+
+            # Gradient direction in degrees, folded into [0, 180).
+            theta = atan2_f64(gy, gx) * (180.0 / PI_F64)
+            if theta < 0.0:
+                theta = theta + 180.0
+
+            angle = 3
+            if (theta >= 0.0 and theta < 22.5) or (theta >= 157.5 and theta <= 180.0):
+                angle = 0
+            elif theta >= 22.5 and theta < 67.5:
+                angle = 1
+            elif theta >= 67.5 and theta < 112.5:
+                angle = 2
+            angle_map[y * w + x] = float(angle)
+
+    # Step 4: non-maximum suppression
+    nms = image_buffer_create_grayscale(w, h)
+    for y in range(1, h - 1):
+        for x in range(1, w - 1):
+            current = buf_get(mag.data, mag.stride_elems, 0, 0, 1, x, y, 0)
+            if current < low_threshold:
+                continue
+            angle = int(angle_map[y * w + x])
+            q = 0.0
+            r = 0.0
+            if angle == 0:
+                q = buf_get(mag.data, mag.stride_elems, 0, 0, 1, x + 1, y, 0)
+                r = buf_get(mag.data, mag.stride_elems, 0, 0, 1, x - 1, y, 0)
+            elif angle == 1:
+                q = buf_get(mag.data, mag.stride_elems, 0, 0, 1, x + 1, y - 1, 0)
+                r = buf_get(mag.data, mag.stride_elems, 0, 0, 1, x - 1, y + 1, 0)
+            elif angle == 2:
+                q = buf_get(mag.data, mag.stride_elems, 0, 0, 1, x, y - 1, 0)
+                r = buf_get(mag.data, mag.stride_elems, 0, 0, 1, x, y + 1, 0)
+            else:
+                q = buf_get(mag.data, mag.stride_elems, 0, 0, 1, x - 1, y - 1, 0)
+                r = buf_get(mag.data, mag.stride_elems, 0, 0, 1, x + 1, y + 1, 0)
+
+            if current >= q and current >= r:
+                mark = 100.0
+                if current >= high_threshold:
+                    mark = 255.0
+                buf_set(nms.data, nms.stride_elems, 0, 0, 1, x, y, 0, mark)
+
+    # Step 5: hysteresis
+    target = image_buffer_create_grayscale(w, h)
+    for y in range(1, h - 1):
+        for x in range(1, w - 1):
+            here = buf_get(nms.data, nms.stride_elems, 0, 0, 1, x, y, 0)
+            if here == 255.0:
+                buf_set(target.data, target.stride_elems, 0, 0, 1, x, y, 0, 255.0)
+            elif here == 100.0:
+                connected = 0
+                for dy in range(-1, 2):
+                    for dx in range(-1, 2):
+                        if buf_get(nms.data, nms.stride_elems, 0, 0, 1,
+                                   x + dx, y + dy, 0) == 255.0:
+                            connected = 1
+                if connected == 1:
+                    buf_set(target.data, target.stride_elems, 0, 0, 1, x, y, 0, 255.0)
+    return target

@@ -1,0 +1,46 @@
+# -*- coding: utf-8 -*-
+# Pure-TKV SIMD NMS correctness checks (uncached, deterministic).
+
+def check_i32(name: "str", got: "i32", want: "i32") -> "i32":
+    if got == want:
+        print("PASS " + name)
+        return 0
+    print("FAIL " + name + " got=" + str(got) + " want=" + str(want))
+    return 1
+
+
+def run() -> "i32":
+    fails = 0
+    seed(11)
+    boxes = BoxSet()
+    i = 0
+    while i < 250:
+        x = uniform(0.0, 300.0)
+        y = uniform(0.0, 300.0)
+        w = uniform(5.0, 60.0)
+        h = uniform(5.0, 60.0)
+        idx = boxes.add(x, y, x + w, y + h, uniform(0.0, 1.0), 0)
+        i = i + 1
+    a = nms_filter(boxes, 0.5, 0.1, 50)
+    b = nms_filter_simd(boxes, 0.5, 0.1, 50)
+    fails = fails + check_i32("nms.simd.len", len(b), len(a))
+    i = 0
+    while i < len(a) and i < len(b):
+        fails = fails + check_i32("nms.simd.idx" + str(i), b[i], a[i])
+        i = i + 1
+
+    # Multi-class input must take the scalar fallback and match exactly.
+    mixed = BoxSet()
+    idx = mixed.add(0.0, 0.0, 10.0, 10.0, 0.9, 0)
+    idx = mixed.add(0.0, 0.0, 10.0, 10.0, 0.8, 1)
+    idx = mixed.add(100.0, 100.0, 110.0, 110.0, 0.7, 2)
+    c = nms_filter(mixed, 0.5, 0.1, 10)
+    d = nms_filter_simd(mixed, 0.5, 0.1, 10)
+    fails = fails + check_i32("nms.simd.multiclass.len", len(d), len(c))
+    i = 0
+    while i < len(c) and i < len(d):
+        fails = fails + check_i32("nms.simd.multiclass.idx" + str(i), d[i], c[i])
+        i = i + 1
+
+    print("smoke_nms_simd fails=" + str(fails))
+    return fails

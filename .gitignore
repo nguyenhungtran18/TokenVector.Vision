@@ -30,7 +30,20 @@ Thumbs.db
 Desktop.ini
 
 ## Distribution artifacts
-!dist/bin/**
-!dist/nuget/*.nupkg
-!dist/nuget/*.snupkg
+# Commit only the release set; probe executables, IL dumps and runtime state are noise.
+dist/*
+!dist/app/
+!dist/bin/
+!dist/nuget/
+!dist/preview/
 !dist/*.zip
+!dist/tkv_vision.exe
+!dist/tkv_viewer_ops.exe
+!dist/TkvAvx2Kernel.dll
+!dist/TkvAvx2.dll
+!dist/System.Numerics.Vectors.dll
+
+## Viewer runtime state (per-machine)
+dist/app/viewer_ready.json
+dist/app/recent.json
+dist/app/app_info.txt

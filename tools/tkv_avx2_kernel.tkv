@@ -1,0 +1,145 @@
+# -*- coding: utf-8 -*-
+# TokenVector-only helper kernel (2026-11-29).
+# This source is compiled by tkvc-tv.exe to IL; the IL is renamed from the
+# compiler's fixed class name TKVApp to TkvAvx2Kernel and assembled with
+# ilasm /dll -> dist\TkvAvx2Kernel.dll (see tools\build_avx2_dll.ps1).
+# All logic is TokenVector; no C# source is involved.
+
+# Greedy NMS over native f32 arrays. Same algorithm/result as
+# vision_detection.nms_filter, but no List<double> traffic: boxes are passed
+# as native buffers of float32 (x1,y1,x2,y2,area), class ids as int32.
+def avx2_nms_impl(px1: "i64", py1: "i64", px2: "i64", py2: "i64",
+                   pa: "i64", pclass: "i64", n: "i32",
+                   threshold: "f64", max_output: "i32", out_kept: "i64") -> "i32":
+    suppressed = []
+    i = 0
+    while i < n:
+        suppressed.append(0)
+        i = i + 1
+    kept = 0
+    i = 0
+    while i < n:
+        if suppressed[i] != 0:
+            i = i + 1
+            continue
+        r = write_i32(out_kept, kept * 4, i)
+        kept = kept + 1
+        if kept >= max_output:
+            break
+        cx1 = float(read_f32(px1, i * 4))
+        cy1 = float(read_f32(py1, i * 4))
+        cx2 = float(read_f32(px2, i * 4))
+        cy2 = float(read_f32(py2, i * 4))
+        c_area = float(read_f32(pa, i * 4))
+        c_class = read_i32(pclass, i * 4)
+        j = i + 1
+        while j < n:
+            if suppressed[j] == 0:
+                if c_class == read_i32(pclass, j * 4):
+                    tx1 = float(read_f32(px1, j * 4))
+                    ty1 = float(read_f32(py1, j * 4))
+                    tx2 = float(read_f32(px2, j * 4))
+                    ty2 = float(read_f32(py2, j * 4))
+                    ix1 = cx1
+                    if tx1 > ix1:
+                        ix1 = tx1
+                    iy1 = cy1
+                    if ty1 > iy1:
+                        iy1 = ty1
+                    ix2 = cx2
+                    if tx2 < ix2:
+                        ix2 = tx2
+                    iy2 = cy2
+                    if ty2 < iy2:
+                        iy2 = ty2
+                    iw = ix2 - ix1
+                    ih = iy2 - iy1
+                    if iw > 0.0 and ih > 0.0:
+                        inter = iw * ih
+                        union = c_area + float(read_f32(pa, j * 4)) - inter
+                        if union > 0.0:
+                            if inter / union >= threshold:
+                                suppressed[j] = 1
+            j = j + 1
+        i = i + 1
+    return kept
+
+
+# Fused BMP decode + bilinear resize + ImageNet normalize into native f32 CHW.
+# `data` is a `bytes` value (List<uint8>) read by path_read_bytes_b.
+def avx2_resize_impl(path: "str", dst_w: "i32", dst_h: "i32",
+                          m0: "f64", m1: "f64", m2: "f64",
+                          s0: "f64", s1: "f64", s2: "f64",
+                          outp: "i64") -> "i32":
+    data = path_read_bytes_b(path)
+    pixel_offset = codec_read_i32_le_b(data, 10)
+    src_w = codec_read_i32_le_b(data, 18)
+    src_h = codec_abs_i32(codec_read_i32_le_b(data, 22))
+    row_bytes = (src_w * 24 + 31) // 32 * 4
+    top_down = 0
+    if codec_read_i32_le_b(data, 22) < 0:
+        top_down = 1
+    mean = [m0, m1, m2]
+    std = [s0, s1, s2]
+    plane = dst_w * dst_h
+    sx = float(src_w) / float(dst_w)
+    sy = float(src_h) / float(dst_h)
+    x0t = []
+    x1t = []
+    axt = []
+    x = 0
+    while x < dst_w:
+        v = (float(x) + 0.5) * sx - 0.5
+        x0 = int(floor(v))
+        x0t.append(clamp_i32(x0, 0, src_w - 1) * 3)
+        x1t.append(clamp_i32(x0 + 1, 0, src_w - 1) * 3)
+        axt.append(v - float(x0))
+        x = x + 1
+    inv0 = 1.0 / std[0]
+    inv1 = 1.0 / std[1]
+    inv2 = 1.0 / std[2]
+    m0 = mean[0]
+    m1 = mean[1]
+    m2 = mean[2]
+    y = 0
+    while y < dst_h:
+        vy = (float(y) + 0.5) * sy - 0.5
+        y0 = clamp_i32(int(floor(vy)), 0, src_h - 1)
+        y1 = clamp_i32(y0 + 1, 0, src_h - 1)
+        ay = vy - float(y0)
+        wy0 = 1.0 - ay
+        wy1 = ay
+        fy0 = y0
+        fy1 = y1
+        if top_down == 0:
+            fy0 = src_h - 1 - y0
+            fy1 = src_h - 1 - y1
+        b0 = pixel_offset + fy0 * row_bytes
+        b1 = pixel_offset + fy1 * row_bytes
+        x = 0
+        while x < dst_w:
+            o0 = x0t[x]
+            o1 = x1t[x]
+            ax = axt[x]
+            ax0 = 1.0 - ax
+            w00 = wy0 * ax0
+            w01 = wy0 * ax
+            w10 = wy1 * ax0
+            w11 = wy1 * ax
+            r = (float(data[b0 + o0 + 2]) * w00) + (float(data[b0 + o1 + 2]) * w01)
+            r = r + (float(data[b1 + o0 + 2]) * w10) + (float(data[b1 + o1 + 2]) * w11)
+            g = (float(data[b0 + o0 + 1]) * w00) + (float(data[b0 + o1 + 1]) * w01)
+            g = g + (float(data[b1 + o0 + 1]) * w10) + (float(data[b1 + o1 + 1]) * w11)
+            b = (float(data[b0 + o0]) * w00) + (float(data[b0 + o1]) * w01)
+            b = b + (float(data[b1 + o0]) * w10) + (float(data[b1 + o1]) * w11)
+            idx = y * dst_w + x
+            r = write_f32(outp, idx * 4, f32(((r / 255.0) - m0) * inv0))
+            r = write_f32(outp, (plane + idx) * 4, f32(((g / 255.0) - m1) * inv1))
+            r = write_f32(outp, (2 * plane + idx) * 4, f32(((b / 255.0) - m2) * inv2))
+            x = x + 1
+        y = y + 1
+    return 0
+
+
+def run() -> "i32":
+    return 0

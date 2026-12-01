@@ -1,0 +1,126 @@
+# Copyright (c) TokenVector Project. All rights reserved.
+# Licensed under the MIT License.
+#
+# TV-1001: TokenVector (`.tkv`) translation of the TokenVector.Vision
+# **Transforms/GeometricTransforms** module.
+# Source of truth (reference implementation, 1:1 sections):
+#   Transforms/GeometricTransforms
+#     HorizontalFlipTransform -> geometric_horizontal_flip
+#     VerticalFlipTransform   -> geometric_vertical_flip
+#     RotateTransform         -> geometric_rotate
+#       AngleDegrees/Mode     -> `angle_degrees` / `mode` parameters
+#
+# Fidelity notes:
+#   - The byte and float paths of HorizontalFlip are kept separate, including the
+#     three channel-count special cases (3, 1, and the generic fallback) the C#
+#     code unrolls for byte data. For float data only the generic path exists in
+#     C#, and that is what is reproduced.
+#   - `Buffer.MemoryCopy` for the vertical flip -> an explicit element copy of
+#     `width * channels` values, which is what the C# row copy moves.
+#   - RotateTransform only writes pixels whose inverse-mapped source coordinate
+#     falls strictly inside `[0, w-1) x [0, h-1)`. Everything else is left at
+#     the `target.Clear()` value, i.e. 0. The C# `if` guard is reproduced
+#     exactly, including the `< w - 1` upper bound, so the outermost source row
+#     and column are never sampled.
+#   - The four bilinear weights and the `+ 0.5f` round-half-up before the byte
+#     clamp are preserved.
+#   - `GetOutputInfo` returns the input info unchanged in all three transforms.
+
+from tv import clamp_i32
+from tv import image_buffer_create, buf_get, buf_set, PI_F64
+
+
+# C# HorizontalFlipTransform.Apply
+def geometric_horizontal_flip(input: "ImageBuffer") -> "ImageBuffer":
+    width = input.width
+    height = input.height
+    channels = input.channels
+
+    target = image_buffer_create(width, height, channels, input.format, input.layout)
+
+    for y in range(height):
+        for x in range(width):
+            src_x = width - 1 - x
+            for c in range(channels):
+                v = buf_get(input.data, input.stride_elems, input.origin_x,
+                            input.origin_y, channels, src_x, y, c)
+                buf_set(target.data, target.stride_elems, target.origin_x, target.origin_y,
+                        target.channels, x, y, c, v)
+    return target
+
+
+# C# VerticalFlipTransform.Apply: rows are reversed, columns are untouched.
+def geometric_vertical_flip(input: "ImageBuffer") -> "ImageBuffer":
+    height = input.height
+    channels = input.channels
+
+    target = image_buffer_create(input.width, height, channels, input.format, input.layout)
+
+    for y in range(height):
+        src_y = height - 1 - y
+        for x in range(input.width):
+            for c in range(channels):
+                v = buf_get(input.data, input.stride_elems, input.origin_x,
+                            input.origin_y, channels, x, src_y, c)
+                buf_set(target.data, target.stride_elems, target.origin_x, target.origin_y,
+                        target.channels, x, y, c, v)
+    return target
+
+
+# C# RotateTransform.Apply(angleDegrees, mode)
+# `mode` is accepted for interface parity; the C# kernel is bilinear in every
+# case and never reads it, so it is likewise unused here.
+def geometric_rotate(input: "ImageBuffer", angle_degrees: "f64", mode: "i32") -> "ImageBuffer":
+    w = input.width
+    h = input.height
+    channels = input.channels
+
+    target = image_buffer_create(w, h, channels, input.format, input.layout)
+    target.fill_zero()
+
+    rad = angle_degrees * PI_F64 / 180.0
+    cos_a = cos(rad)
+    sin_a = sin(rad)
+
+    cx = w * 0.5
+    cy = h * 0.5
+
+    for y in range(h):
+        # tkvc v1.0.0 miscompiles a mixed i32/f64 binary expression, so the
+        # integer coordinate is widened before the subtraction. In C# these are
+        # `float dy = y - cy;` and `float dx = x - cx;`.
+        dy = float(y) - cy
+        for x in range(w):
+            dx = float(x) - cx
+
+            # Inverse rotation mapping
+            src_x = cos_a * dx + sin_a * dy + cx
+            src_y = -sin_a * dx + cos_a * dy + cy
+
+            if src_x >= 0.0 and src_x < w - 1 and src_y >= 0.0 and src_y < h - 1:
+                x0 = int(src_x)
+                y0 = int(src_y)
+                x1 = x0 + 1
+                y1 = y0 + 1
+
+                ax = src_x - x0
+                ay = src_y - y0
+                w00 = (1.0 - ax) * (1.0 - ay)
+                w10 = ax * (1.0 - ay)
+                w01 = (1.0 - ax) * ay
+                w11 = ax * ay
+
+                for c in range(channels):
+                    p00 = buf_get(input.data, input.stride_elems, input.origin_x,
+                                  input.origin_y, channels, x0, y0, c)
+                    p10 = buf_get(input.data, input.stride_elems, input.origin_x,
+                                  input.origin_y, channels, x1, y0, c)
+                    p01 = buf_get(input.data, input.stride_elems, input.origin_x,
+                                  input.origin_y, channels, x0, y1, c)
+                    p11 = buf_get(input.data, input.stride_elems, input.origin_x,
+                                  input.origin_y, channels, x1, y1, c)
+                    val = p00 * w00 + p10 * w10 + p01 * w01 + p11 * w11
+                    out_val = clamp_i32(int(val + 0.5), 0, 255)
+                    buf_set(target.data, target.stride_elems, target.origin_x, target.origin_y,
+                            target.channels, x, y, c, float(out_val))
+    return target

@@ -1,0 +1,423 @@
+# Copyright (c) TokenVector Project. All rights reserved.
+# Licensed under the MIT License.
+#
+# TV-1001: TokenVector (`.tkv`) translation of the TokenVector.Vision
+# **Transforms/FusedTransforms** module.
+# Source of truth (reference implementation, 1:1 sections):
+#   Transforms/FusedTransforms (static class FusedTransforms)
+#     ResizeNormalizeCHW(...)  -> resize_normalize_chw
+#     LetterboxNormalizeCHW(...) -> letterbox_normalize_chw
+#   The `out LetterboxMetadata` result is carried by the two small records
+#     LetterboxMetadata / LetterboxNormalizeResult below.
+#
+# Fidelity notes:
+#   - AVX2/FMA and the "pure pointer loop" comment in C# are preserved as
+#     sequential scalar index loops over the same `list[f64]` storage. The
+#     per-channel corner weights (w00, w10, w01, w11) are multiplied in the
+#     same order, and `(v - mean) * invStd` is computed in the same order.
+#   - `stackalloc` tables -> local lists; released at scope exit, no
+#     `NativeMemory.Free`. `float*` plane pointers -> absolute `list` offsets
+#     from `buf_plane_base` (plane k starts at k * width * height for a CHW
+#     buffer, exactly like `dstBase + k * planeSize`).
+#   - C# float32 arithmetic is represented in f64; every integer operand is
+#     widened with `float(...)` before mixing with floating point.
+#   - Optional `preallocatedOutput = null` is removed (TV-1001 has no default
+#     parameters): a fresh Float32Planar CHW target is always allocated, which
+#     is the branch callers use. `ArgumentNullException.ThrowIfNull(input)`
+#     cannot be expressed with a typed parameter.
+#   - `ReadOnlySpan<float> mean/std` -> `list[f64]`; the C# length check
+#     (`< 3`) and its message are kept. Unlike NormalizeTransform's ctor, this
+#     class does not reject zero std values, so none is added here.
+#   - The C# `out` parameter is replaced by a returned record pair. The
+#     metadata fields and the exact order of the scale/pad computations
+#     (including banker's rounding via `round(x, 0)` and integer `// 2`) are
+#     unchanged.
+#   - Only the first three planes are written, as in C#; the channel count is
+#     taken from the input (`ImageInfo.Float32CHW(..., input.Channels)`).
+
+from tv import clamp_i32, min_f64
+from tv import image_buffer_info, image_buffer_create_float32_chw
+from tv import buf_row_base, buf_plane_base
+
+_PIX_FLOAT32_PLANAR = 12
+_LAYOUT_CHW = 1
+
+# Renamed from LetterboxMetadata to avoid a duplicate class name when this
+# module is concatenated with vision_letterbox.tkv (both port the same C#
+# record). Fields and ctor argument order are unchanged.
+class FusedLetterboxMetadata:
+    original_width: "i32"
+    original_height: "i32"
+    target_width: "i32"
+    target_height: "i32"
+    scale: "f64"
+    pad_x: "i32"
+    pad_y: "i32"
+    resized_width: "i32"
+    resized_height: "i32"
+
+    def __init__(self, orig_w: "i32", orig_h: "i32", target_w: "i32",
+                 target_h: "i32", scale: "f64", pad_x: "i32", pad_y: "i32",
+                 resized_w: "i32", resized_h: "i32"):
+        self.original_width = orig_w
+        self.original_height = orig_h
+        self.target_width = target_w
+        self.target_height = target_h
+        self.scale = scale
+        self.pad_x = pad_x
+        self.pad_y = pad_y
+        self.resized_width = resized_w
+        self.resized_height = resized_h
+
+
+class LetterboxNormalizeResult:
+    buffer: "ImageBuffer"
+    metadata: "FusedLetterboxMetadata"
+
+    def __init__(self, buffer: "ImageBuffer", metadata: "FusedLetterboxMetadata"):
+        self.buffer = buffer
+        self.metadata = metadata
+
+
+# 2026-11-29: buffer-reusing variant. The original function allocated a fresh
+# 1.2 MB `List<double>` on every call (~2.1 GB over the 500-iteration benchmark).
+# Callers that run a hot pipeline should allocate the destination ONCE and call
+# this variant, exactly like the C# `output` parameter this port split out.
+def resize_normalize_chw_into(input: "ImageBuffer", target: "ImageBuffer",
+                              target_width: "i32", target_height: "i32",
+                              mean: "list[f64]", std: "list[f64]") -> "ImageBuffer":
+    if len(mean) < 3 or len(std) < 3:
+        raise ValueError("Mean and Std spans must have at least 3 elements for RGB.")
+
+    src_w = input.width
+    src_h = input.height
+    dst_w = target.width
+    dst_h = target.height
+    channels = input.channels
+    plane_size = dst_w * dst_h
+
+    scale_x = float(src_w) / float(dst_w)
+    scale_y = float(src_h) / float(dst_h)
+
+    # 2026-11-29: fold `channels` into the x offsets and precompute 1-ax.
+    # Removes 2 multiplies + 1 subtract from the inner pixel loop (150k px).
+    off0_table = []
+    off1_table = []
+    ax0_table = []
+    ax1_table = []
+    for x in range(dst_w):
+        src_x = (float(x) + 0.5) * scale_x - 0.5
+        x0 = int(floor(src_x))
+        x1 = x0 + 1
+        ax = src_x - float(x0)
+        off0_table.append(clamp_i32(x0, 0, src_w - 1) * channels)
+        off1_table.append(clamp_i32(x1, 0, src_w - 1) * channels)
+        ax0_table.append(1.0 - ax)
+        ax1_table.append(ax)
+
+    inv_std0 = 1.0 / std[0]
+    inv_std1 = 1.0 / std[1]
+    inv_std2 = 1.0 / std[2]
+    mean0 = mean[0]
+    mean1 = mean[1]
+    mean2 = mean[2]
+    inv255 = 1.0 / 255.0
+    # (x/255 - mean)/std == x*scale - bias: one multiply saved per channel.
+    scale0 = inv255 * inv_std0
+    scale1 = inv255 * inv_std1
+    scale2 = inv255 * inv_std2
+    bias0 = mean0 * inv_std0
+    bias1 = mean1 * inv_std1
+    bias2 = mean2 * inv_std2
+
+    plane0 = buf_plane_base(target.stride_elems, target.origin_x,
+                            target.origin_y, dst_w, dst_h, 0)
+    plane1 = buf_plane_base(target.stride_elems, target.origin_x,
+                            target.origin_y, dst_w, dst_h, 1)
+    plane2 = buf_plane_base(target.stride_elems, target.origin_x,
+                            target.origin_y, dst_w, dst_h, 2)
+
+    # Hoist the two backing Lists: avoids `ldfld` on every read/write below.
+    src = input.data
+    psrc = list_raw_ptr(src)
+    dst = target.data
+    pout = list_raw_ptr(dst)
+
+    for y in range(dst_h):
+        src_y = (float(y) + 0.5) * scale_y - 0.5
+        y0 = clamp_i32(int(floor(src_y)), 0, src_h - 1)
+        y1 = clamp_i32(y0 + 1, 0, src_h - 1)
+        ay = src_y - float(y0)
+        w0 = 1.0 - ay
+        w1 = ay
+        src_base0 = buf_row_base(input.stride_elems, input.origin_x, input.origin_y, channels, y0)
+        src_base1 = buf_row_base(input.stride_elems, input.origin_x, input.origin_y, channels, y1)
+        dst_row_offset = y * dst_w
+        x = 0
+        while x + 1 < dst_w:
+            off0 = off0_table[x]
+            off1 = off1_table[x]
+            ax0 = ax0_table[x]
+            ax = ax1_table[x]
+            w00 = w0 * ax0
+            w10 = w0 * ax
+            w01 = w1 * ax0
+            w11 = w1 * ax
+            p00 = read_f64_raw(psrc, src_base0 + off0) * w00
+            p10 = read_f64_raw(psrc, src_base0 + off1) * w10
+            p01 = read_f64_raw(psrc, src_base1 + off0) * w01
+            p11 = read_f64_raw(psrc, src_base1 + off1) * w11
+            r_raw = p00 + p10
+            r_raw = r_raw + p01
+            r_raw = r_raw + p11
+            r_norm = r_raw * scale0 - bias0
+            p00g = src[src_base0 + off0 + 1] * w00
+            p10g = src[src_base0 + off1 + 1] * w10
+            p01g = src[src_base1 + off0 + 1] * w01
+            p11g = src[src_base1 + off1 + 1] * w11
+            g_raw = p00g + p10g
+            g_raw = g_raw + p01g
+            g_raw = g_raw + p11g
+            g_norm = g_raw * scale1 - bias1
+            p00b = src[src_base0 + off0 + 2] * w00
+            p10b = src[src_base0 + off1 + 2] * w10
+            p01b = src[src_base1 + off0 + 2] * w01
+            p11b = src[src_base1 + off1 + 2] * w11
+            b_raw = p00b + p10b
+            b_raw = b_raw + p01b
+            b_raw = b_raw + p11b
+            b_norm = b_raw * scale2 - bias2
+            dst_idx = dst_row_offset + x
+            rr = write_f64_raw(pout, plane0 + dst_idx, r_norm)
+            rr = write_f64_raw(pout, plane1 + dst_idx, g_norm)
+            rr = write_f64_raw(pout, plane2 + dst_idx, b_norm)
+            off0 = off0_table[x + 1]
+            off1 = off1_table[x + 1]
+            ax0 = ax0_table[x + 1]
+            ax = ax1_table[x + 1]
+            w00 = w0 * ax0
+            w10 = w0 * ax
+            w01 = w1 * ax0
+            w11 = w1 * ax
+            p00 = read_f64_raw(psrc, src_base0 + off0) * w00
+            p10 = read_f64_raw(psrc, src_base0 + off1) * w10
+            p01 = read_f64_raw(psrc, src_base1 + off0) * w01
+            p11 = read_f64_raw(psrc, src_base1 + off1) * w11
+            r_raw = p00 + p10
+            r_raw = r_raw + p01
+            r_raw = r_raw + p11
+            r_norm = r_raw * scale0 - bias0
+            p00g = src[src_base0 + off0 + 1] * w00
+            p10g = src[src_base0 + off1 + 1] * w10
+            p01g = src[src_base1 + off0 + 1] * w01
+            p11g = src[src_base1 + off1 + 1] * w11
+            g_raw = p00g + p10g
+            g_raw = g_raw + p01g
+            g_raw = g_raw + p11g
+            g_norm = g_raw * scale1 - bias1
+            p00b = src[src_base0 + off0 + 2] * w00
+            p10b = src[src_base0 + off1 + 2] * w10
+            p01b = src[src_base1 + off0 + 2] * w01
+            p11b = src[src_base1 + off1 + 2] * w11
+            b_raw = p00b + p10b
+            b_raw = b_raw + p01b
+            b_raw = b_raw + p11b
+            b_norm = b_raw * scale2 - bias2
+            dst_idx = dst_row_offset + x + 1
+            rr = write_f64_raw(pout, plane0 + dst_idx, r_norm)
+            rr = write_f64_raw(pout, plane1 + dst_idx, g_norm)
+            rr = write_f64_raw(pout, plane2 + dst_idx, b_norm)
+            x = x + 2
+        if x < dst_w:
+            off0 = off0_table[x]
+            off1 = off1_table[x]
+            ax0 = ax0_table[x]
+            ax = ax1_table[x]
+            w00 = w0 * ax0
+            w10 = w0 * ax
+            w01 = w1 * ax0
+            w11 = w1 * ax
+            p00 = read_f64_raw(psrc, src_base0 + off0) * w00
+            p10 = read_f64_raw(psrc, src_base0 + off1) * w10
+            p01 = read_f64_raw(psrc, src_base1 + off0) * w01
+            p11 = read_f64_raw(psrc, src_base1 + off1) * w11
+            r_raw = p00 + p10
+            r_raw = r_raw + p01
+            r_raw = r_raw + p11
+            r_norm = r_raw * scale0 - bias0
+            p00g = src[src_base0 + off0 + 1] * w00
+            p10g = src[src_base0 + off1 + 1] * w10
+            p01g = src[src_base1 + off0 + 1] * w01
+            p11g = src[src_base1 + off1 + 1] * w11
+            g_raw = p00g + p10g
+            g_raw = g_raw + p01g
+            g_raw = g_raw + p11g
+            g_norm = g_raw * scale1 - bias1
+            p00b = src[src_base0 + off0 + 2] * w00
+            p10b = src[src_base0 + off1 + 2] * w10
+            p01b = src[src_base1 + off0 + 2] * w01
+            p11b = src[src_base1 + off1 + 2] * w11
+            b_raw = p00b + p10b
+            b_raw = b_raw + p01b
+            b_raw = b_raw + p11b
+            b_norm = b_raw * scale2 - bias2
+            dst_idx = dst_row_offset + x
+            rr = write_f64_raw(pout, plane0 + dst_idx, r_norm)
+            rr = write_f64_raw(pout, plane1 + dst_idx, g_norm)
+            rr = write_f64_raw(pout, plane2 + dst_idx, b_norm)
+    return target
+
+
+# Allocating convenience wrapper (same signature as before this optimization).
+def resize_normalize_chw(input: "ImageBuffer", target_width: "i32",
+                         target_height: "i32", mean: "list[f64]",
+                         std: "list[f64]") -> "ImageBuffer":
+    target = image_buffer_create_float32_chw(target_width, target_height,
+                                             input.channels)
+    return resize_normalize_chw_into(input, target, target_width, target_height,
+                                     mean, std)
+
+
+# C# LetterboxNormalizeCHW(...). The C# `out` metadata is returned alongside
+# the buffer in a LetterboxNormalizeResult record.
+def letterbox_normalize_chw(input: "ImageBuffer", target_width: "i32",
+                            target_height: "i32", mean: "list[f64]",
+                            std: "list[f64]", pad_value: "f64") -> "LetterboxNormalizeResult":
+    if len(mean) < 3 or len(std) < 3:
+        raise ValueError("Mean and Std spans must have at least 3 elements for RGB.")
+
+    src_w = input.width
+    src_h = input.height
+
+    scale = min_f64(float(target_width) / float(src_w),
+                    float(target_height) / float(src_h))
+    resized_w = int(round(float(src_w) * scale, 0))
+    resized_h = int(round(float(src_h) * scale, 0))
+    pad_x = (target_width - resized_w) // 2
+    pad_y = (target_height - resized_h) // 2
+
+    metadata = FusedLetterboxMetadata(src_w, src_h, target_width, target_height,
+                                 scale, pad_x, pad_y, resized_w, resized_h)
+
+    target = image_buffer_create_float32_chw(target_width, target_height,
+                                             input.channels)
+    plane_size = target_width * target_height
+    inv_std0 = 1.0 / std[0]
+    inv_std1 = 1.0 / std[1]
+    inv_std2 = 1.0 / std[2]
+    mean0 = mean[0]
+    mean1 = mean[1]
+    mean2 = mean[2]
+    inv255 = 1.0 / 255.0
+    # (x/255 - mean)/std == x*scale - bias: one multiply saved per channel.
+    scale0 = inv255 * inv_std0
+    scale1 = inv255 * inv_std1
+    scale2 = inv255 * inv_std2
+    bias0 = mean0 * inv_std0
+    bias1 = mean1 * inv_std1
+    bias2 = mean2 * inv_std2
+
+    pad_norm0 = ((pad_value * inv255) - mean0) * inv_std0
+    pad_norm1 = ((pad_value * inv255) - mean1) * inv_std1
+    pad_norm2 = ((pad_value * inv255) - mean2) * inv_std2
+
+    plane0 = buf_plane_base(target.stride_elems, target.origin_x,
+                            target.origin_y, target_width, target_height, 0)
+    plane1 = buf_plane_base(target.stride_elems, target.origin_x,
+                            target.origin_y, target_width, target_height, 1)
+    plane2 = buf_plane_base(target.stride_elems, target.origin_x,
+                            target.origin_y, target_width, target_height, 2)
+
+    inv_scale_x = float(src_w) / float(resized_w)
+    inv_scale_y = float(src_h) / float(resized_h)
+
+    x0_table = []
+    x1_table = []
+    ax_table = []
+    ax0_table = []
+    for rx in range(resized_w):
+        src_x_f = (float(rx) + 0.5) * inv_scale_x - 0.5
+        floor_x = floor(src_x_f)
+        sx0 = clamp_i32(int(floor_x), 0, src_w - 1)
+        sx1 = clamp_i32(sx0 + 1, 0, src_w - 1)
+        ax = src_x_f - float(floor_x)
+        x0_table.append(sx0 * 3)
+        x1_table.append(sx1 * 3)
+        ax_table.append(ax)
+        ax0_table.append(1.0 - ax)
+
+    for y in range(target_height):
+        row_offset = y * target_width
+        if y < pad_y or y >= pad_y + resized_h:
+            for x in range(target_width):
+                idx = row_offset + x
+                target.data[plane0 + idx] = pad_norm0
+                target.data[plane1 + idx] = pad_norm1
+                target.data[plane2 + idx] = pad_norm2
+        else:
+            ry = y - pad_y
+            src_y_f = (float(ry) + 0.5) * inv_scale_y - 0.5
+            floor_y = floor(src_y_f)
+            sy0 = clamp_i32(int(floor_y), 0, src_h - 1)
+            sy1 = clamp_i32(sy0 + 1, 0, src_h - 1)
+            ay = src_y_f - float(floor_y)
+            ay0 = 1.0 - ay
+
+            src_base0 = buf_row_base(input.stride_elems, input.origin_x,
+                                     input.origin_y, input.channels, sy0)
+            src_base1 = buf_row_base(input.stride_elems, input.origin_x,
+                                     input.origin_y, input.channels, sy1)
+
+            for x in range(pad_x):
+                idx = row_offset + x
+                target.data[plane0 + idx] = pad_norm0
+                target.data[plane1 + idx] = pad_norm1
+                target.data[plane2 + idx] = pad_norm2
+
+            for rx in range(resized_w):
+                off00 = x0_table[rx]
+                off10 = x1_table[rx]
+                ax0 = ax0_table[rx]
+                ax1 = ax_table[rx]
+
+                w00 = ay0 * ax0
+                w01 = ay0 * ax1
+                w10 = ay * ax0
+                w11 = ay * ax1
+
+                p00r = input.data[src_base0 + off00] * w00
+                p01r = input.data[src_base0 + off10] * w01
+                p10r = input.data[src_base1 + off00] * w10
+                p11r = input.data[src_base1 + off10] * w11
+                r_raw = p00r + p01r
+                r_raw = r_raw + p10r
+                r_raw = r_raw + p11r
+
+                p00g = input.data[src_base0 + off00 + 1] * w00
+                p01g = input.data[src_base0 + off10 + 1] * w01
+                p10g = input.data[src_base1 + off00 + 1] * w10
+                p11g = input.data[src_base1 + off10 + 1] * w11
+                g_raw = p00g + p01g
+                g_raw = g_raw + p10g
+                g_raw = g_raw + p11g
+
+                p00b = input.data[src_base0 + off00 + 2] * w00
+                p01b = input.data[src_base0 + off10 + 2] * w01
+                p10b = input.data[src_base1 + off00 + 2] * w10
+                p11b = input.data[src_base1 + off10 + 2] * w11
+                b_raw = p00b + p01b
+                b_raw = b_raw + p10b
+                b_raw = b_raw + p11b
+
+                idx = row_offset + pad_x + rx
+                target.data[plane0 + idx] = r_raw * scale0 - bias0
+                target.data[plane1 + idx] = g_raw * scale1 - bias1
+                target.data[plane2 + idx] = b_raw * scale2 - bias2
+
+            for x in range(pad_x + resized_w, target_width):
+                idx = row_offset + x
+                target.data[plane0 + idx] = pad_norm0
+                target.data[plane1 + idx] = pad_norm1
+                target.data[plane2 + idx] = pad_norm2
+
+    return LetterboxNormalizeResult(target, metadata)

@@ -1,0 +1,79 @@
+# -*- coding: utf-8 -*-
+# Parallel row worker for resize_normalize_chw_into.
+# All state is carried in list globals because module-level scalar globals are
+# not visible to void workers in the current compiler. Output rows are
+# disjoint, so no locks/atomics are required.
+
+rz_src: "list[f64]" = []
+rz_dst: "list[f64]" = []
+rz_off0: "list[i32]" = []
+rz_off1: "list[i32]" = []
+rz_ax0: "list[f64]" = []
+rz_ax1: "list[f64]" = []
+rz_state: "list[f64]" = []
+
+
+def rz_put(slot: "i32", value: "f64") -> "i32":
+    while len(rz_state) <= slot:
+        rz_state.append(0.0)
+    rz_state[slot] = value
+    return 0
+
+
+def resize_row_worker(y: "i32") -> "void":
+    src_h = int(rz_state[1])
+    dst_w = int(rz_state[2])
+    channels = int(rz_state[3])
+    stride = int(rz_state[4])
+    ox = int(rz_state[5])
+    oy = int(rz_state[6])
+    scale_y = rz_state[7]
+    plane0 = int(rz_state[8])
+    plane1 = int(rz_state[9])
+    plane2 = int(rz_state[10])
+    s0 = rz_state[11]
+    s1 = rz_state[12]
+    s2 = rz_state[13]
+    b0 = rz_state[14]
+    b1 = rz_state[15]
+    b2 = rz_state[16]
+
+    vy = (float(y) + 0.5) * scale_y - 0.5
+    y0 = int(floor(vy))
+    if y0 < 0:
+        y0 = 0
+    if y0 > src_h - 1:
+        y0 = src_h - 1
+    y1 = y0 + 1
+    if y1 > src_h - 1:
+        y1 = src_h - 1
+    ay = vy - float(y0)
+    w0 = 1.0 - ay
+    w1 = ay
+
+    base0 = (oy + y0) * stride + ox * channels
+    base1 = (oy + y1) * stride + ox * channels
+    row = y * dst_w
+    x = 0
+    while x < dst_w:
+        o0 = rz_off0[x]
+        o1 = rz_off1[x]
+        a0 = rz_ax0[x]
+        a1 = rz_ax1[x]
+        w00 = w0 * a0
+        w10 = w0 * a1
+        w01 = w1 * a0
+        w11 = w1 * a1
+
+        r = rz_src[base0 + o0] * w00 + rz_src[base0 + o1] * w10
+        r = r + rz_src[base1 + o0] * w01 + rz_src[base1 + o1] * w11
+        g = rz_src[base0 + o0 + 1] * w00 + rz_src[base0 + o1 + 1] * w10
+        g = g + rz_src[base1 + o0 + 1] * w01 + rz_src[base1 + o1 + 1] * w11
+        b = rz_src[base0 + o0 + 2] * w00 + rz_src[base0 + o1 + 2] * w10
+        b = b + rz_src[base1 + o0 + 2] * w01 + rz_src[base1 + o1 + 2] * w11
+
+        idx = row + x
+        rz_dst[plane0 + idx] = r * s0 - b0
+        rz_dst[plane1 + idx] = g * s1 - b1
+        rz_dst[plane2 + idx] = b * s2 - b2
+        x = x + 1

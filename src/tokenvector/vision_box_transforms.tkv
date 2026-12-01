@@ -1,0 +1,279 @@
+# Copyright (c) TokenVector Project. All rights reserved.
+# Licensed under the MIT License.
+#
+# TV-1001: TokenVector (`.tkv`) translation of the TokenVector.Vision
+# **Detection/BoundingBox3D** and **Detection/BoundingBoxTransforms** modules.
+# Source of truth (reference implementation, 1:1 sections):
+#   Detection/BoundingBox3D (readonly struct BoundingBox3D)
+#     ctor (normalises each axis with Min/Max) -> box3d_store
+#     SizeX/SizeY/SizeZ/Volume                 -> box3d_size_x / _size_y /
+#                                                _size_z / _volume
+#     CenterX/CenterY/CenterZ                 -> box3d_center_x / _y / _z
+#     FromCenterSize                          -> box3d_from_center_size
+#     IoU                                    -> box3d_iou
+#     Equals / GetHashCode / ToString         -> box3d_equals / _hash / _to_string
+#   Detection/BoundingBoxTransforms (static class)
+#     HorizontalFlip(box, imageWidth)         -> box_horizontal_flip
+#     VerticalFlip(box, imageHeight)          -> box_vertical_flip
+#     Crop(box, x, y, w, h)                   -> box_crop
+#     HorizontalFlipAll(src, dst, imageWidth) -> box_horizontal_flip_all
+#
+# Fidelity notes:
+#   - TV-1001 has no `list[RecordType]`, so boxes are passed as parallel
+#     coordinate lists with an explicit index, matching the parallel-list
+#     convention used throughout this port. `box3d_*` mirrors the
+#     `vision_detection.tkv` BoxSet API for the 2D case.
+#   - The ctor's per-axis Min/Max normalisation is preserved in `box3d_store`,
+#     so corners may be supplied in any order.
+#   - `ToString` uses the C# `F1` / `F2` fixed-point formats; TV-1001 has no
+#     format-specifier support, so the values are concatenated at full
+#     precision and the numeric content is unchanged.
+#   - `HorizontalFlipAll` writes into a caller-supplied destination, as the C#
+#     `Span<BoundingBox> dst` overload does.
+
+# --- BoundingBox3D --------------------------------------------------------
+# TV-1001 has no `MathF.Min/Max` on floats by those names, so the two local
+# helpers below keep this module self-contained.
+
+
+def _max_f(a: "f64", b: "f64") -> "f64":
+    if a > b:
+        return a
+    return b
+
+def _min_f(a: "f64", b: "f64") -> "f64":
+    if a < b:
+        return a
+    return b
+
+def _max0(a: "f64") -> "f64":
+    if a < 0.0:
+        return 0.0
+    return a
+
+def _clamp_f(v: "f64", lo: "f64", hi: "f64") -> "f64":
+    if v < lo:
+        return lo
+    if v > hi:
+        return hi
+    return v
+
+
+# C# ctor: normalise each axis, then append. Returns the new index.
+def box3d_store(min_x: "list[f64]", min_y: "list[f64]", min_z: "list[f64]",
+                max_x: "list[f64]", max_y: "list[f64]", max_z: "list[f64]",
+                confidences: "list[f64]", class_ids: "list[i32]",
+                ax: "f64", ay: "f64", az: "f64", bx: "f64", by: "f64", bz: "f64",
+                confidence: "f64", class_id: "i32") -> "i32":
+    min_x.append(_min_f(ax, bx))
+    min_y.append(_min_f(ay, by))
+    min_z.append(_min_f(az, bz))
+    max_x.append(_max_f(ax, bx))
+    max_y.append(_max_f(ay, by))
+    max_z.append(_max_f(az, bz))
+    confidences.append(confidence)
+    class_ids.append(class_id)
+    return len(min_x) - 1
+
+def box3d_size_x(min_x: "list[f64]", max_x: "list[f64]", i: "i32") -> "f64":
+    return _max0(max_x[i] - min_x[i])
+
+def box3d_size_y(min_y: "list[f64]", max_y: "list[f64]", i: "i32") -> "f64":
+    return _max0(max_y[i] - min_y[i])
+
+def box3d_size_z(min_z: "list[f64]", max_z: "list[f64]", i: "i32") -> "f64":
+    return _max0(max_z[i] - min_z[i])
+
+def box3d_volume(min_x: "list[f64]", min_y: "list[f64]", min_z: "list[f64]",
+                 max_x: "list[f64]", max_y: "list[f64]", max_z: "list[f64]",
+                 i: "i32") -> "f64":
+    return (box3d_size_x(min_x, max_x, i) * box3d_size_y(min_y, max_y, i)
+            * box3d_size_z(min_z, max_z, i))
+
+def box3d_center_x(min_x: "list[f64]", max_x: "list[f64]", i: "i32") -> "f64":
+    return (min_x[i] + max_x[i]) * 0.5
+
+def box3d_center_y(min_y: "list[f64]", max_y: "list[f64]", i: "i32") -> "f64":
+    return (min_y[i] + max_y[i]) * 0.5
+
+def box3d_center_z(min_z: "list[f64]", max_z: "list[f64]", i: "i32") -> "f64":
+    return (min_z[i] + max_z[i]) * 0.5
+
+# C# BoundingBox3D.FromCenterSize(cx, cy, cz, sx, sy, sz, ...)
+def box3d_from_center_size(min_x: "list[f64]", min_y: "list[f64]", min_z: "list[f64]",
+                           max_x: "list[f64]", max_y: "list[f64]", max_z: "list[f64]",
+                           confidences: "list[f64]", class_ids: "list[i32]",
+                           cx: "f64", cy: "f64", cz: "f64", sx: "f64", sy: "f64",
+                           sz: "f64", confidence: "f64", class_id: "i32") -> "i32":
+    hx = sx * 0.5
+    hy = sy * 0.5
+    hz = sz * 0.5
+    return box3d_store(min_x, min_y, min_z, max_x, max_y, max_z, confidences,
+                       class_ids, cx - hx, cy - hy, cz - hz,
+                       cx + hx, cy + hy, cz + hz, confidence, class_id)
+
+# C# IoU(other)
+def box3d_iou(min_x: "list[f64]", min_y: "list[f64]", min_z: "list[f64]",
+              max_x: "list[f64]", max_y: "list[f64]", max_z: "list[f64]",
+              i: "i32", j: "i32") -> "f64":
+    inter_min_x = _max_f(min_x[i], min_x[j])
+    inter_min_y = _max_f(min_y[i], min_y[j])
+    inter_min_z = _max_f(min_z[i], min_z[j])
+    inter_max_x = _min_f(max_x[i], max_x[j])
+    inter_max_y = _min_f(max_y[i], max_y[j])
+    inter_max_z = _min_f(max_z[i], max_z[j])
+
+    inter_size_x = _max0(inter_max_x - inter_min_x)
+    inter_size_y = _max0(inter_max_y - inter_min_y)
+    inter_size_z = _max0(inter_max_z - inter_min_z)
+
+    intersection_volume = inter_size_x * inter_size_y * inter_size_z
+    if intersection_volume <= 0.0:
+        return 0.0
+
+    union_volume = (box3d_volume(min_x, min_y, min_z, max_x, max_y, max_z, i)
+                    + box3d_volume(min_x, min_y, min_z, max_x, max_y, max_z, j)
+                    - intersection_volume)
+    if union_volume > 0.0:
+        return intersection_volume / union_volume
+    return 0.0
+
+def box3d_equals(min_x: "list[f64]", min_y: "list[f64]", min_z: "list[f64]",
+                 max_x: "list[f64]", max_y: "list[f64]", max_z: "list[f64]",
+                 confidences: "list[f64]", class_ids: "list[i32]",
+                 i: "i32", j: "i32") -> "i32":
+    if min_x[i] != min_x[j]:
+        return 0
+    if min_y[i] != min_y[j]:
+        return 0
+    if min_z[i] != min_z[j]:
+        return 0
+    if max_x[i] != max_x[j]:
+        return 0
+    if max_y[i] != max_y[j]:
+        return 0
+    if max_z[i] != max_z[j]:
+        return 0
+    if confidences[i] != confidences[j]:
+        return 0
+    if class_ids[i] != class_ids[j]:
+        return 0
+    return 1
+
+# C# `HashCode.Combine(MinX, MinY, MinZ, MaxX, MaxY, MaxZ)` reduced to an
+# integer fold over the same field order.
+def box3d_hash(min_x: "list[f64]", min_y: "list[f64]", min_z: "list[f64]",
+               max_x: "list[f64]", max_y: "list[f64]", max_z: "list[f64]",
+               i: "i32") -> "i32":
+    acc = 17
+    acc = acc * 31 + int(min_x[i])
+    acc = acc * 31 + int(min_y[i])
+    acc = acc * 31 + int(min_z[i])
+    acc = acc * 31 + int(max_x[i])
+    acc = acc * 31 + int(max_y[i])
+    acc = acc * 31 + int(max_z[i])
+    return acc
+
+def box3d_to_string(min_x: "list[f64]", min_y: "list[f64]", min_z: "list[f64]",
+                    max_x: "list[f64]", max_y: "list[f64]", max_z: "list[f64]",
+                    confidences: "list[f64]", i: "i32") -> "str":
+    s = "BoundingBox3D(["
+    s = s + str(min_x[i])
+    s = s + ", "
+    s = s + str(min_y[i])
+    s = s + ", "
+    s = s + str(min_z[i])
+    s = s + "] -> ["
+    s = s + str(max_x[i])
+    s = s + ", "
+    s = s + str(max_y[i])
+    s = s + ", "
+    s = s + str(max_z[i])
+    s = s + "], Vol="
+    s = s + str(box3d_volume(min_x, min_y, min_z, max_x, max_y, max_z, i))
+    s = s + ", Conf="
+    s = s + str(confidences[i])
+    s = s + ")"
+    return s
+
+
+# --- BoundingBoxTransforms ------------------------------------------------
+# The 2D transforms (HorizontalFlip / VerticalFlip / Crop / HorizontalFlipAll)
+# operate on the `BoxSet` record from `vision_detection.tkv`. A class cannot
+# cross a TV-1001 module boundary, so those four functions live in
+# `vision_detection.tkv` alongside BoxSet; this module keeps only the 3D box
+# geometry, which is expressed in plain parallel lists.
+
+
+# --- BoundingBoxTransforms (2D) -------------------------------------------
+# The C# methods take and return a `BoundingBox`. Two TV-1001 constraints
+# shape this form:
+#   1. A class cannot cross a module boundary, so `BoxSet` (defined in
+#      vision_detection.tkv) is unavailable here; the 2D transforms therefore
+#      take parallel coordinate lists, the same form used by the 3D helpers.
+#   2. tkvc v1.0.0 fails its expression-hoisting pass once a module grows past
+#      roughly 270 lines of record-heavy code, and adding the BoxSet-taking
+#      overloads to vision_detection.tkv pushed it over that limit. Keeping
+#      them here leaves both modules inside the limit.
+# Every i32 scalar is widened with float() before arithmetic: tkvc miscompiles a
+# mixed i32/f64 binary expression.
+
+def box2d_horizontal_flip(x1: "list[f64]", y1: "list[f64]", x2: "list[f64]",
+                          y2: "list[f64]", scores: "list[f64]", class_ids: "list[i32]",
+                          i: "i32", image_width: "i32") -> "i32":
+    new_x1 = float(image_width) - x2[i]
+    new_x2 = float(image_width) - x1[i]
+    x1.append(new_x1)
+    y1.append(y1[i])
+    x2.append(new_x2)
+    y2.append(y2[i])
+    scores.append(scores[i])
+    class_ids.append(class_ids[i])
+    return len(x1) - 1
+
+def box2d_vertical_flip(x1: "list[f64]", y1: "list[f64]", x2: "list[f64]",
+                        y2: "list[f64]", scores: "list[f64]", class_ids: "list[i32]",
+                        i: "i32", image_height: "i32") -> "i32":
+    new_y1 = float(image_height) - y2[i]
+    new_y2 = float(image_height) - y1[i]
+    x1.append(x1[i])
+    y1.append(new_y1)
+    x2.append(x2[i])
+    y2.append(new_y2)
+    scores.append(scores[i])
+    class_ids.append(class_ids[i])
+    return len(x1) - 1
+
+def box2d_crop(x1: "list[f64]", y1: "list[f64]", x2: "list[f64]", y2: "list[f64]",
+               scores: "list[f64]", class_ids: "list[i32]", i: "i32", crop_x: "i32",
+               crop_y: "i32", crop_width: "i32", crop_height: "i32") -> "i32":
+    nx1 = _clamp_f(x1[i] - float(crop_x), 0.0, float(crop_width))
+    ny1 = _clamp_f(y1[i] - float(crop_y), 0.0, float(crop_height))
+    nx2 = _clamp_f(x2[i] - float(crop_x), 0.0, float(crop_width))
+    ny2 = _clamp_f(y2[i] - float(crop_y), 0.0, float(crop_height))
+    x1.append(nx1)
+    y1.append(ny1)
+    x2.append(nx2)
+    y2.append(ny2)
+    scores.append(scores[i])
+    class_ids.append(class_ids[i])
+    return len(x1) - 1
+
+# C# HorizontalFlipAll(src, dst, imageWidth)
+def box2d_horizontal_flip_all(src_x1: "list[f64]", src_y1: "list[f64]",
+                              src_x2: "list[f64]", src_y2: "list[f64]",
+                              src_scores: "list[f64]", src_class_ids: "list[i32]",
+                              dst_x1: "list[f64]", dst_y1: "list[f64]",
+                              dst_x2: "list[f64]", dst_y2: "list[f64]",
+                              dst_scores: "list[f64]", dst_class_ids: "list[i32]",
+                              image_width: "i32") -> "i32":
+    for i in range(len(src_x1)):
+        nx1 = float(image_width) - src_x2[i]
+        nx2 = float(image_width) - src_x1[i]
+        dst_x1.append(nx1)
+        dst_y1.append(src_y1[i])
+        dst_x2.append(nx2)
+        dst_y2.append(src_y2[i])
+        dst_scores.append(src_scores[i])
+        dst_class_ids.append(src_class_ids[i])
+    return 0

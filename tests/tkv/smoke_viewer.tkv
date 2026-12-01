@@ -1,0 +1,190 @@
+# -*- coding: utf-8 -*-
+# Viewer test trước: khóa contract ImageBuffer + codec + painter + NMS.
+# Không tuyên bố tools\view_image.ps1 đã có; xem docs\VIEWER_ACCEPTANCE.md.
+# Exit code 0 = all checks passed.
+
+def check_i32(name: "str", got: "i32", want: "i32") -> "i32":
+    if got == want:
+        print("PASS " + name)
+        return 0
+    print("FAIL " + name + " got=" + str(got) + " want=" + str(want))
+    return 1
+
+def check_f64(name: "str", got: "f64", want: "f64") -> "i32":
+    d = got - want
+    if d < 0.0:
+        d = -d
+    if d <= 0.0001:
+        print("PASS " + name)
+        return 0
+    print("FAIL " + name + " got=" + str(got) + " want=" + str(want))
+    return 1
+
+def make_viewer_source(width: "i32", height: "i32") -> "ImageBuffer":
+    img = image_buffer_create_rgb(width, height)
+    buf_fill(img.data, 0.0)
+    for y in range(height):
+        for x in range(width):
+            for c in range(3):
+                v = 10 + x * 13 + y * 29 + c * 47
+                buf_set(img.data, img.stride_elems, 0, 0, 3, x, y, c, float(v))
+    return img
+
+def make_rgb_copy(src: "ImageBuffer") -> "ImageBuffer":
+    dst = image_buffer_create_rgb(src.width, src.height)
+    for y in range(src.height):
+        for x in range(src.width):
+            for c in range(3):
+                v = buf_get(src.data, src.stride_elems, src.origin_x,
+                            src.origin_y, src.channels, x, y, c)
+                buf_set(dst.data, dst.stride_elems, dst.origin_x,
+                        dst.origin_y, dst.channels, x, y, c, v)
+    return dst
+
+def rgb_max_abs_diff(got: "ImageBuffer", want: "ImageBuffer") -> "f64":
+    if got.width != want.width or got.height != want.height:
+        return 999999.0
+    if got.channels != want.channels:
+        return 999999.0
+    max_diff = 0.0
+    for y in range(got.height):
+        for x in range(got.width):
+            for c in range(got.channels):
+                a = buf_get(got.data, got.stride_elems, got.origin_x,
+                            got.origin_y, got.channels, x, y, c)
+                b = buf_get(want.data, want.stride_elems, want.origin_x,
+                            want.origin_y, want.channels, x, y, c)
+                d = a - b
+                if d < 0.0:
+                    d = -d
+                if d > max_diff:
+                    max_diff = d
+    return max_diff
+
+def run() -> "i32":
+    fails = 0
+    src = make_viewer_source(4, 3)
+
+    # --- ImageBuffer metadata và không mất pixel ---------------------------
+    fails = fails + check_i32("image.w", src.width, 4)
+    fails = fails + check_i32("image.h", src.height, 3)
+    fails = fails + check_i32("image.c", src.channels, 3)
+    fails = fails + check_i32("image.format_rgb24", src.format, PIXEL_FORMAT_RGB24)
+    fails = fails + check_i32("image.layout_hwc", src.layout, MEMORY_LAYOUT_HWC)
+    fails = fails + check_i32("image.origin_x", src.origin_x, 0)
+    fails = fails + check_i32("image.origin_y", src.origin_y, 0)
+    fails = fails + check_i32("image.stride_elems", src.stride_elems, 12)
+    fails = fails + check_i32("image.stride_bytes", src.stride, 12)
+    fails = fails + check_i32("image.is_float", src.is_float, 0)
+    fails = fails + check_i32("image.ref_count", src.ref_count, 1)
+    fails = fails + check_i32("image.not_disposed", src.is_disposed, 0)
+    fails = fails + check_i32("image.elements", src.element_count(), 36)
+    fails = fails + check_i32("image.data_len", len(src.data), 36)
+    fails = fails + check_i32("pixel.known.r",
+        int(buf_get(src.data, src.stride_elems, 0, 0, 3, 1, 1, 0)), 52)
+    fails = fails + check_i32("pixel.known.g",
+        int(buf_get(src.data, src.stride_elems, 0, 0, 3, 1, 1, 1)), 99)
+    fails = fails + check_i32("pixel.known.b",
+        int(buf_get(src.data, src.stride_elems, 0, 0, 3, 1, 1, 2)), 146)
+    rc = buf_set(src.data, src.stride_elems, 0, 0, 3, 0, 0, 0, 201.0)
+    fails = fails + check_i32("pixel.write.rc", rc, 0)
+    fails = fails + check_i32("pixel.write.value",
+        int(buf_get(src.data, src.stride_elems, 0, 0, 3, 0, 0, 0)), 201)
+    buf_set(src.data, src.stride_elems, 0, 0, 3, 0, 0, 0, 10.0)
+
+    # --- Lossless codec roundtrip ------------------------------------------
+    bmp = codec_encode_to_bytes(src, "bmp")
+    binfo = codec_decode_header(bmp)
+    fails = fails + check_i32("bmp.header.w", binfo.width, 4)
+    fails = fails + check_i32("bmp.header.h", binfo.height, 3)
+    fails = fails + check_i32("bmp.header.c", binfo.channels, 3)
+    bdec = codec_decode_new(bmp)
+    fails = fails + check_i32("bmp.roundtrip.diff", int(rgb_max_abs_diff(bdec, src)), 0)
+
+    qoi = codec_encode_to_bytes(src, "qoi")
+    qinfo = codec_decode_header(qoi)
+    fails = fails + check_i32("qoi.header.w", qinfo.width, 4)
+    fails = fails + check_i32("qoi.header.h", qinfo.height, 3)
+    qdec = codec_decode_new(qoi)
+    fails = fails + check_i32("qoi.roundtrip.diff", int(rgb_max_abs_diff(qdec, src)), 0)
+
+    ppm = codec_encode_to_bytes(src, "ppm")
+    pinfo = codec_decode_header(ppm)
+    fails = fails + check_i32("ppm.header.w", pinfo.width, 4)
+    fails = fails + check_i32("ppm.header.h", pinfo.height, 3)
+    pdec = codec_decode_new(ppm)
+    fails = fails + check_i32("ppm.roundtrip.diff", int(rgb_max_abs_diff(pdec, src)), 0)
+
+    # --- Original vs processed: không so sánh chính nó ----------------------
+    orig = make_viewer_source(4, 3)
+    processed = make_rgb_copy(orig)
+    fails = fails + check_f64("diff.identical_copy", rgb_max_abs_diff(orig, processed), 0.0)
+    buf_set(processed.data, processed.stride_elems, 0, 0, 3, 2, 1, 1,
+            buf_get(processed.data, processed.stride_elems, 0, 0, 3, 2, 1, 1) + 1.0)
+    fails = fails + check_f64("diff.one_pixel", rgb_max_abs_diff(orig, processed), 1.0)
+    fails = fails + check_f64("diff.source_unchanged", rgb_max_abs_diff(orig, make_viewer_source(4, 3)), 0.0)
+
+    # --- BoxSet + NMS output cho overlay ------------------------------------
+    boxes = BoxSet()
+    i0 = boxes.add(0.0, 0.0, 4.0, 4.0, 0.9, 1)
+    i1 = boxes.add(0.5, 0.5, 4.5, 4.5, 0.8, 1)
+    i2 = boxes.add(8.0, 8.0, 12.0, 12.0, 0.95, 2)
+    fails = fails + check_i32("boxset.count", boxes.count(), 3)
+    fails = fails + check_i32("boxset.normalize.x1", int(boxes.x1[i0]), 0)
+    fails = fails + check_i32("boxset.normalize.x2", int(boxes.x2[i0]), 4)
+    fails = fails + check_i32("boxset.class", boxes.class_ids[i2], 2)
+    fails = fails + check_f64("boxset.score", boxes.scores[i2], 0.95)
+    kept = nms_filter(boxes, 0.5, 0.1, 10)
+    fails = fails + check_i32("nms.len", len(kept), 2)
+    if len(kept) == 2:
+        fails = fails + check_i32("nms.top_index", kept[0], i2)
+        fails = fails + check_i32("nms.second_index", kept[1], i0)
+        fails = fails + check_i32("nms.duplicate_removed", kept[1] == i1, 0)
+
+    # --- Painter overlay ----------------------------------------------------
+    img = image_buffer_create_rgb(8, 8)
+    buf_fill(img.data, 0.0)
+    before_r = buf_get(img.data, img.stride_elems, 0, 0, 3, 2, 2, 0)
+    before_g = buf_get(img.data, img.stride_elems, 0, 0, 3, 2, 2, 1)
+    before_b = buf_get(img.data, img.stride_elems, 0, 0, 3, 2, 2, 2)
+    bx1 = [1.0]
+    by1 = [1.0]
+    bx2 = [5.0]
+    by2 = [5.0]
+    red = painter_color_red()
+    rc = painter_draw_bounding_box(img, bx1, by1, bx2, by2, 0, "",
+                                   red, 1, 0.0)
+    fails = fails + check_i32("painter.rc", rc, 0)
+    fails = fails + check_i32("painter.border.r",
+        int(buf_get(img.data, img.stride_elems, 0, 0, 3, 1, 1, 0)), 255)
+    fails = fails + check_i32("painter.border.g",
+        int(buf_get(img.data, img.stride_elems, 0, 0, 3, 1, 1, 1)), 0)
+    fails = fails + check_i32("painter.border.b",
+        int(buf_get(img.data, img.stride_elems, 0, 0, 3, 1, 1, 2)), 0)
+    fails = fails + check_i32("painter.interior_unchanged",
+        int(buf_get(img.data, img.stride_elems, 0, 0, 3, 2, 2, 0) +
+            buf_get(img.data, img.stride_elems, 0, 0, 3, 2, 2, 1) +
+            buf_get(img.data, img.stride_elems, 0, 0, 3, 2, 2, 2) -
+            before_r - before_g - before_b), 0)
+    fails = fails + check_i32("painter.outside_unchanged",
+        int(buf_get(img.data, img.stride_elems, 0, 0, 3, 0, 0, 0)), 0)
+    rc = painter_set_pixel(img, -1, -1, red)
+    fails = fails + check_i32("painter.out_of_bounds.rc", rc, 0)
+    fails = fails + check_i32("painter.out_of_bounds.noop",
+        int(buf_get(img.data, img.stride_elems, 0, 0, 3, 0, 0, 0)), 0)
+
+    # Render overlay trên copy, không sửa original/source.
+    overlay_src = make_viewer_source(16, 16)
+    overlay = make_rgb_copy(overlay_src)
+    if len(kept) > 0:
+        for k in range(len(kept)):
+            idx = kept[k]
+            rc = painter_draw_bounding_box(overlay, boxes.x1, boxes.y1,
+                                           boxes.x2, boxes.y2, idx, "",
+                                           painter_color_green(), 1, 0.0)
+            fails = fails + check_i32("overlay.rc." + str(k), rc, 0)
+    fails = fails + check_f64("overlay.source_unchanged",
+        rgb_max_abs_diff(overlay_src, make_viewer_source(16, 16)), 0.0)
+
+    print("smoke_viewer fails=" + str(fails))
+    return fails
